@@ -1,6 +1,6 @@
 ---
 name: responsa
-description: Search and read the Bar-Ilan Responsa Project (פרויקט השו"ת, שו"ת בר אילן) installed on this PC (any version; tested on v29), through the responsa MCP tools (search, get_results, open_text). Use for finding Torah sources, quotes, halachic discussions in responsa, Talmud, Rambam, Shulchan Aruch, commentaries, and for reading a specific source by reference.
+description: Search and read the Bar-Ilan Responsa Project (פרויקט השו"ת, שו"ת בר אילן) installed on this PC (any version), through the responsa MCP tools (search, get_results, open_text). Use for finding Torah sources, quotes, halachic discussions in responsa, Talmud, Rambam, Shulchan Aruch, commentaries, and for reading a specific source by reference.
 ---
 
 # Bar-Ilan Responsa (שו"ת בר אילן) through the `responsa` MCP tools
@@ -11,10 +11,12 @@ The tools drive the user's own licensed Responsa program in a private, invisible
 
 1. `search` with an advanced-syntax query. Pass `all_databases: true` unless the question is about specific books; then pass `books` instead (see "Searching only some books").
    - Without `books`, the search covers every database, even when the user limited their own Responsa to some books. The tool selects all databases in its own private instance; the user's own selection is never used or changed. When the user's selection was set aside, the reply has a `scope_note`; tell the user if it matters to them.
-   - A `scope_warning` means the tool could not make sure that every database was searched (on this Responsa version, or Responsa still said the search was limited to books). The results may be incomplete: say so, and ask the user to send the output of `responsa-mcp.exe doctor`.
+   - A `scope_warning` means the tool could not make sure that every database was searched (on this Responsa version, or Responsa still said the search was limited to books). The results may be incomplete: say so, and ask the user to send the output of `responsa-mcp.exe doctor --no-text`.
+   - **A leftover limit.** If a search without `books` still has a `scope_warning`, or "החיפוש מוגבל לספרים" in `responsa_messages`, tell the user once that the results may come only from the books chosen in their own Responsa. Do not loop: do not repeat the search, with or without `all_databases`, to get around it. Go on with the results you have, and say they may be incomplete.
 2. Look at `total` and `by_database`.
-   - Too many results (Responsa refuses more than 32,000): narrow the query.
-   - Zero results: broaden the query (prefixes, spellings, abbreviations, synonyms).
+   - `too_many_results: true` (no `total`): Responsa refused the search, more than 32,000 results. This is **not** "no sources": narrow the query.
+   - `query_error` (no `total`): Responsa did not run the query; the field is its message, verbatim. This is **not** "no sources": fix the query.
+   - `total: 0`: really no results. Broaden the query (prefixes, spellings, abbreviations, synonyms).
 3. Read the snippets. Use `get_results` for more (at most 50 per call).
 4. To read more of a result than its snippet, call `open_text` with a reference built from its source line (see "References" below). Each call opens one unit: an amud, a chapter, a siman or a teshuva. Open texts sparingly: see "Responsa's weekly save quota" below.
 5. **Cite exactly the source line Responsa returned** (`source`). Never invent a reference. Quote the text as returned; do not "fix" it.
@@ -26,12 +28,16 @@ Keep extraction small and to the point of the question. Don't page through whole
 Responsa counts every text the tool saves to read it, per PC, over 7 days. Above about 800,000 Responsa blocks **all** text saving on the PC for days, the user's own saves in their own Responsa included (its "internal error 430"). Searches and `get_results` are not counted.
 
 - **Prefer snippets.** Answer from `search` and `get_results` snippets when they are enough. Open a text only when the question needs more of it.
-- **Ask for little.** `open_text` saves only the start of the text, page by page, up to `max_chars` (default 5,000), at most 10 pages a call. Give a small `max_chars` (2,000–5,000) unless the whole unit is really needed. A short unit that `max_chars` covers is saved whole at once.
+- **Ask for little.** `open_text` saves only the start of the text, page by page, up to `max_chars` (default 5,000, at least 500), at most 10 pages a call. Give a small `max_chars` (2,000–5,000) unless the whole unit is really needed. A short unit that `max_chars` covers is saved whole at once.
 - **Long texts.** If `more` says only the first 10 pages were saved, the rest was not saved and cannot be read with a larger `max_chars`. Quote from what you have, or search for the part you need.
 - **Read the reply.** `saved` says how it was saved (`window, N pages` or `all`). `truncated: true` with `more` means only the start was saved; ask again with a larger `max_chars` only if needed. `save_quota` shows what this call added and the use of the last 7 days.
 - **Near the limit.** A `quota_warning` means the quota is 75% used or more. Tell the user, and open texts only when essential.
-- **`quota_stop`.** A reply with `quota_stop` saved some pages, then stopped because the next page could reach the quota. The text is only the start (`truncated`). Use it, tell the user what `quota_stop` says, and do not ask for more.
+- **`quota_stop`.** A reply with `quota_stop` saved some pages, then stopped because the next page could reach the quota (or Responsa refused it). The text is only the start (`truncated`), and its `more` says not to ask again. Use it, tell the user what `quota_stop` says, and do not call `open_text` again with a larger `max_chars`.
+- **No text is never a result.** When Responsa refuses a text save it may still write a file with only a line of asterisks and say "הקובץ נשמר". The tool never returns that as a text. With the quota blocked, the error says so (as below); otherwise the error says "Responsa saved no text". Do not retry; tell the user, and ask for the output of `responsa-mcp.exe doctor --no-text`.
 - **Stopped or blocked.** If `open_text` refuses because the quota could be reached, or Responsa says error 430, tell the user exactly what the message says: saving is blocked for their own Responsa too, until the date it gives. Do not retry `open_text`; keep using search snippets. `status` shows the quota (`save_quota`).
+- **A view that cannot be paged.** If `open_text` says this Responsa version's text view could not be paged, nothing was saved. Use snippets instead. Only if the user needs that text, call `open_text` again with `save_whole_unit: true`: it saves the whole unit at once and counts all of it. Tell the user.
+- **Paging stopped.** If `more` says the text view stopped scrolling before the end, the rest cannot be saved; a larger `max_chars` will not help.
+- **Reports without using the quota.** When you ask the user for a report, ask for `responsa-mcp.exe doctor --no-text`. It runs every check except saving a text, so it adds nothing to the quota. Plain `doctor` saves one short text.
 - The tool only reads this counter. It never changes or works around it, and neither may you: do not suggest editing `Responsa.ini`.
 
 ## Query language (advanced search)
@@ -70,9 +76,9 @@ Tips:
 - **Distance order differs between versions.** Responsa 29 and 34 read `[a:b]` as min:max, Responsa 31 as max:min. Write min:max. When Responsa rejects the query with "המרחק המקסימלי קטן מהמרחק המינימלי", the tool swaps the two numbers in every `[a:b]` and searches once more. The result then has `ran_as` (the query as run) and `distance_note`. A negative range swaps the same way (`[-5:5]` runs as `[5:-5]`). Do not swap yourself.
 
 Errors come back in `responsa_messages`, verbatim in Hebrew:
-- "שגיאה בהגדרת השאילתה: ..." means the syntax is wrong. Fix it and search again.
-- "נמצאו מעל 32000 תוצאות" means the query is too broad.
-- "לא נמצאה כל תוצאה!" means no results.
+- "שגיאה בהגדרת השאילתה: ..." means the syntax is wrong (the reply has `query_error`). Fix it and search again.
+- "נמצאו מעל 32000 תוצאות" means the query is too broad (the reply has `too_many_results`).
+- "לא נמצאה כל תוצאה!" means no results (`total: 0`).
 
 ## Searching only some books (`books`)
 
@@ -120,8 +126,8 @@ Rules:
 ## When something fails
 
 - **"Responsa was not found":** the user must have Responsa installed. Setting `RESPONSA_MCP_EXE` to the full path of `RESPONSA.exe` overrides the search for it.
-- **"did not save to the tool's path"**, **"the Save As window ... was not recognized"** or **"... did not keep the tool's file name"**: this Responsa version's Save As window behaved in a way the tool does not handle. Nothing was read, so no wrong text was returned. Do not retry more than once. Ask the user to run `responsa-mcp.exe doctor` and send its output (its `save_dialog` line says what the Save As window did).
-- **An error naming a control "measured on Responsa 29":** a window of this version differs from Responsa 29. Do not retry; ask the user to report it with the output of `doctor`.
+- **"did not save to the tool's path"**, **"the Save As window ... was not recognized"** or **"... did not keep the tool's file name"**: this Responsa version's Save As window behaved in a way the tool does not handle. Nothing was read, so no wrong text was returned. Do not retry more than once. Ask the user to run `responsa-mcp.exe doctor --no-text` and send its output (its `save_dialog` line says what the Save As window did, and `save_commands` how each save command was found in this version's menus).
+- **An error naming a control "measured on Responsa 29":** a window of this version differs from Responsa 29. Do not retry; ask the user to report it with the output of `responsa-mcp.exe doctor --no-text`.
 - **A start-up message about the disk:** the Responsa Disk-on-Key must be connected.
 - **"שגיאה מס' 15: לא ניתן לפתוח את הקובץ" (error 15), with a `hint`:** Responsa could not open a file. Seen when Responsa had no `TMP` variable (Claude Desktop does not pass it); the tool now completes the environment itself (`environment` in `status`). Do not retry more than once. Tell the user the `hint`: check the temp folder it names and the Responsa disk, and send the output of `responsa-mcp.exe doctor`.
 - **"the search did not finish"** or **"the Save As window did not open"**, ending with "Windows of the private instance: …": the tool met a window of this Responsa version that it does not know. The list names each window's title, type and buttons. Do not retry more than once. Ask the user to run `responsa-mcp.exe doctor` and send its output: its `windows:` line shows the same list.

@@ -128,6 +128,16 @@ namespace ResponsaMcp
         public FatalDialogError(string message) : base("Responsa reported: " + message) { }
     }
     /// <summary>A stored results window is no longer a window of our instance.</summary>
+    /// <summary>
+    /// IT-934 (finding 8): Responsa itself showed its error 430 (a refused text save) in a dialog. Only Ui.DialogError
+    /// raises it, from a dialog's own text; the tool's own messages never become a quota error.
+    /// </summary>
+    internal sealed class Responsa430Error : ToolError
+    {
+        public readonly string DialogText;
+        public Responsa430Error(string prefix, string dialogText) : base(prefix + dialogText) { DialogText = dialogText; }
+    }
+
     internal sealed class WindowGone : ToolError
     {
         public WindowGone() : base("the results window of this search is gone; run the search again") { }

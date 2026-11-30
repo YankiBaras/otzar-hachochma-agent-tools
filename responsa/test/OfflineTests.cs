@@ -39,11 +39,161 @@ namespace ResponsaMcp
             WindowTests();     // IT-892
             QuotaTests();      // IT-933
             PageTests();       // IT-933
+            FollowupTests(samples);   // IT-934
             Check(Ui.FixBidi("(תלמוד ירושלמי (וילנא") == "תלמוד ירושלמי (וילנא)", "FixBidi visual parenthesis");
             Check(Ui.FixBidi("תלמוד בבלי") == "תלמוד בבלי", "FixBidi plain");
             Check(McpServer.Serialize(new Dictionary<string, object> { { "t", "גמ' <a> & b" } }) == "{\"t\":\"גמ' <a> & b\"}", "Serialize keeps ' < > & plain");
             Console.WriteLine(string.Format("{0} passed, {1} failed", passed, failed));
             return failed == 0 ? 0 : 1;
+        }
+
+        // ---- IT-934: follow-ups from the Responsa 34 pilot
+        // The blocked Report= value below was measured by Yosef Michael Yoskovitz on his Responsa 34 (his review and diff,
+        // 2026-11-30), used here as test data with credit (IT-934). Read only: the tool never writes such a value.
+        const string PilotBlocked = "231126116116,241126323155,25112611511,261126116529,27112611168,291126224618,991126800000,";
+        static void FollowupTests(string samples)
+        {
+            var today = new DateTime(2026, 11, 30);
+            // 1. an empty or asterisk-only text is never a success
+            string stars = " *   *   *   *   * \r\n";
+            Check(SaveParse.SavedNothing(stars), "empty text: a file of only the closing asterisks (what Responsa writes when it refuses)");
+            Check(SaveParse.SavedNothing(""), "empty text: an empty file");
+            Check(SaveParse.SavedNothing("\r\n\r\n"), "empty text: a file of empty lines");
+            Check(SaveParse.SavedNothing("בבלי ברכות ב א \r\n" + new string('=', 40) + " \r\n" + stars), "empty text: a title, '=' and asterisks, no body");
+            string real = "בבלי ברכות ב א \r\n" + new string('=', 40) + " \r\nמאימתי קורין את שמע בערבין.\r\n *   *   * \r\nמשעה שהכהנים נכנסים לאכול.\r\n" + stars;
+            Check(!SaveParse.SavedNothing(real), "empty text: a real text with a line of asterisks in it is a text");
+            string title; string body = SaveParse.ParseText(real, out title);
+            Check(body.Contains("*   *   *") && body.StartsWith("מאימתי") && body.EndsWith("לאכול."), "empty text: the asterisk line inside a real text is kept (" + body.Replace("\n", " | ") + ")");
+            Check(SaveParse.IsBlank(" * \n * ") && !SaveParse.IsBlank("* א *") && SaveParse.IsBlank(null), "empty text: IsBlank");
+            Check(SaveParse.MergePages(new[] { stars }, out title, out title) == "", "empty text: a page of asterisks merges to nothing (then refused)");
+            // with the pilot's blocked counter: a quota error that says so
+            var blocked = SaveQuota.Parse("[FileSavingParams]\r\nReport=" + PilotBlocked + "\r\n", today);
+            Check(blocked.Blocked && blocked.Used == 323155 + 11511 + 116529 + 11168 + 224618 && blocked.Report()["frees_on"].ToString() == "2026-12-06",
+                "pilot's value on 30.11: blocked by the 99 entry, 686,981 in 24-30.11 (" + blocked.State + " " + blocked.Used + ")");
+            var before = SaveQuota.Parse("[FileSavingParams]\r\nReport=" + PilotBlocked.Replace("991126800000,", "") + "\r\n", new DateTime(2026, 11, 29));
+            Check(before.Blocked && before.Used == 803097, "pilot's value on 29.11 without the 99 entry: 803,097 is over 800,000, blocked (" + before.Used + ")");
+            var e1 = Tools.EmptySave("בבלי ברכות ב א", blocked);
+            Check(e1 is QuotaError && e1.Message.Contains("saved no text") && e1.Message.Contains("used up") && e1.Message.Contains("2026-12-06"), "empty text + blocked counter: a QuotaError naming the quota (" + e1.Message + ")");
+            var ok = SaveQuota.Parse("[FileSavingParams]\r\nReport=3011261457,\r\n", today);
+            var e2 = Tools.EmptySave("בבלי ברכות ב א", ok);
+            Check(!(e2 is QuotaError) && e2.Message.Contains("saved no text") && e2.Message.Contains("430") && e2.Message.Contains("1,457 of 800,000") && e2.Message.Contains("doctor --no-text"),
+                "empty text + counter not blocked: an error, not a result, that names 430 and asks for doctor --no-text (" + e2.Message + ")");
+            Check(!(Tools.EmptySave("x", null) is QuotaError) && !(Tools.EmptySave("x", SaveQuota.Parse("[FileSavingParams]\nReport=abc", today)) is QuotaError), "empty text: an unread or unknown counter is not taken as blocked");
+
+            // 2. no hardcoded version in the instructions or the skill
+            Check(McpServer.Instructions("Responsa 34.0.0.0").Contains("Responsa 34.0.0.0") && !McpServer.Instructions("Responsa 34.0.0.0").Contains("v29"), "instructions: the detected version (" + McpServer.Instructions("Responsa 34.0.0.0") + ")");
+            Check(!McpServer.Instructions(null).Contains("29") && McpServer.Instructions(null).Contains("installed on this PC") && !McpServer.Instructions("?").Contains("?"), "instructions: neutral when the version is not known");
+            var json = new JavaScriptSerializer();
+            var srv = new McpServer(new List<ToolDef>(), TextWriter.Null) { ResponsaVersion = () => "Responsa 34.0.0.0" };
+            var init = json.Deserialize<Dictionary<string, object>>(srv.Handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"));
+            string ins = (string)((Dictionary<string, object>)init["result"])["instructions"];
+            Check(ins.Contains("Responsa 34.0.0.0") && !ins.Contains("v29"), "initialize: instructions name the version installed (" + ins + ")");
+            srv = new McpServer(new List<ToolDef>(), TextWriter.Null) { ResponsaVersion = () => { throw new ToolError("Responsa was not found"); } };
+            init = json.Deserialize<Dictionary<string, object>>(srv.Handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"));
+            ins = (string)((Dictionary<string, object>)init["result"])["instructions"];
+            Check(!ins.Contains("29") && ins.Contains("installed on this PC"), "initialize: no Responsa found is still answered, with neutral instructions");
+            string skill = Path.Combine(samples, "..", "..", "skill", "responsa", "SKILL.md");
+            if (File.Exists(skill))
+            {
+                string desc = File.ReadAllLines(skill).FirstOrDefault(l => l.StartsWith("description:")) ?? "";
+                Check(desc.Length > 0 && !desc.Contains("v29") && !desc.Contains("29"), "skill: the description names no version (" + desc + ")");
+            }
+            else Check(false, "skill: SKILL.md not found at " + skill);
+
+            // 3. status gives the count and the folder of kept copies, never every path
+            var paths = Enumerable.Range(1, 35).Select(i => @"C:\x\workspace\" + i + ".kept.bak").ToList();
+            var ks = Tools.KeptSummary(paths, @"C:\x\workspace");
+            Check(ks.Count == 2 && (int)ks["kept_workspace_backups"] == 35 && (string)ks["kept_workspace_backups_folder"] == @"C:\x\workspace", "status: 35 kept copies are a count and a folder");
+            Check(!McpServer.Serialize(ks).Contains(".kept.bak"), "status: no path of a kept copy");
+            Check(Tools.KeptSummary(new List<string>(), "f").Count == 0 && Tools.KeptSummary(null, "f").Count == 0, "status: no kept copy, no key");
+
+            // 4. command ids by their menu text (the trees below as read on Responsa 29 by doctor --no-text)
+            var text29 = new MenuNode()
+                .Popup("&קובץ", new MenuNode()
+                    .Popup("&שמור", new MenuNode().Add("הקטע ה&נבחר", 32828).Add("&חלון", 32834).Add("ה&כל\tCtrl+S", 32836))
+                    .Add("", 0).Add("&יציאה", 57665))
+                .Popup("&עריכה", new MenuNode().Add("העתק ה&כל", 32949));
+            string found;
+            Check(MenuCommands.Find(text29, Ids.TextSaveAllCmd.Path, out found) == 32836 && found == "קובץ > שמור > הכל", "menu: 'שמור > הכל' is 32836 on 29 (" + found + ")");
+            Check(MenuCommands.Find(text29, Ids.TextSaveWindowCmd.Path, out found) == 32834, "menu: 'שמור > חלון' is 32834 on 29");
+            var r = MenuCommands.Choose(text29, Ids.TextSaveAllCmd);
+            Check(r.ByText && r.Id == 32836 && r.How.Contains("found by its menu text") && r.How.Contains("the same as measured"), "menu: found by text says so (" + r.How + ")");
+            var results29 = new MenuNode()
+                .Popup("&קובץ", new MenuNode().Popup("&שמור", new MenuNode().Add("&חלון (המסומנים)", 32835).Add("ה&כל (המסומנים)", 32837)))
+                .Popup("&תצוגה", new MenuNode().Add("&סמן טווח...", 33438).Add("סמן הכל", 33373).Popup("הפוך בחירה", new MenuNode().Add("הכל", 32803)));
+            Check(MenuCommands.Find(results29, Ids.ResultsSaveCmd.Path, out found) == 32837, "menu: results 'שמור > הכל (המסומנים)' is 32837 on 29");
+            Check(MenuCommands.Find(results29, Ids.MarkRangeCmd.Path, out found) == 33438, "menu: 'סמן טווח...' is 33438 on 29 (dots and & ignored)");
+            Check(MenuCommands.Find(results29, Ids.TextSaveAllCmd.Path, out found) == -1, "menu: the text 'שמור > הכל' is not the results 'הכל (המסומנים)', nor 'הפוך בחירה > הכל'");
+            // another version: other ids are taken by text, and say what 29 had
+            var other = new MenuNode().Popup("קובץ", new MenuNode().Popup("שמור", new MenuNode().Add("חלון", 40001).Add("הכל", 40002)));
+            r = MenuCommands.Choose(other, Ids.TextSaveAllCmd);
+            Check(r.ByText && r.Id == 40002 && r.How.Contains("Responsa 29 had 32836"), "menu: another version's id is used, and the error text says 29 had another (" + r.How + ")");
+            // not found, ambiguous, no menu: the measured id, and why
+            r = MenuCommands.Choose(new MenuNode().Popup("File", new MenuNode().Add("Save", 1)), Ids.TextSaveAllCmd);
+            Check(!r.ByText && r.Id == 32836 && r.How.Contains("measured on Responsa 29") && r.How.Contains("no menu item"), "menu: not found: the fallback id, said (" + r.How + ")");
+            var two = new MenuNode().Popup("א", new MenuNode().Popup("שמור", new MenuNode().Add("הכל", 1))).Popup("ב", new MenuNode().Popup("שמור", new MenuNode().Add("הכל", 2)));
+            r = MenuCommands.Choose(two, Ids.TextSaveAllCmd);
+            Check(!r.ByText && r.Id == 32836 && r.How.Contains("different ids"), "menu: two matches with different ids: no guess, the fallback (" + r.How + ")");
+            var same = new MenuNode().Popup("א", new MenuNode().Popup("שמור", new MenuNode().Add("הכל", 7))).Popup("ב", new MenuNode().Popup("שמור", new MenuNode().Add("הכל", 7)));
+            Check(MenuCommands.Choose(same, Ids.TextSaveAllCmd).Id == 7, "menu: two matches with the same id are that id");
+            r = MenuCommands.Choose(null, Ids.TextSaveWindowCmd);
+            Check(!r.ByText && r.Id == 32834 && r.How.Contains("no readable menu"), "menu: no menu: the fallback");
+            Check(MenuCommands.Clean("ה&כל\tCtrl+S") == "הכל" && MenuCommands.Clean("A&&B") == "A&B" && MenuCommands.Clean("  &סמן טווח... ") == "סמן טווח", "menu: Clean");
+            Check(MenuCommands.Describe(results29).Contains("קובץ > שמור > הכל (המסומנים) = 32837"), "menu: Describe lists 'path = id'");
+
+            // 8. a quota stop never suggests a larger max_chars
+            string more = Tools.More(false, false, true, 2600, 5000);
+            Check(more.Contains("quota_stop") && more.Contains("Do not ask again") && !more.Contains("ask for more"), "more: a quota stop says not to ask for more (" + more + ")");
+            more = Tools.More(false, true, true, 2600, 60000);
+            Check(more.Contains("quota_stop") && !more.Contains("first " + Tools.MaxTextPages + " pages"), "more: a quota stop is not reported as the page cap");
+            Check(Tools.More(false, false, false, 2600, 5000).Contains("a larger max_chars"), "more: the start of a text without a quota stop still may ask for more");
+            Check(Tools.More(false, true, false, 26000, 60000).Contains("first " + Tools.MaxTextPages + " pages"), "more: the page cap");
+            Check(Tools.More(true, false, false, 5000, 5000) == "the text is longer than max_chars", "more: a complete text cut at max_chars");
+
+            // 9 (Itamar Levi's review, finding 7): no "הכל" when paging fails; the unpaged view only on request
+            var otProps = (Dictionary<string, object>)ToolDefs.Build(null).First(d => d.Name == "open_text").Schema["properties"];
+            Check(otProps.ContainsKey("save_whole_unit") && (string)((Dictionary<string, object>)otProps["save_whole_unit"])["type"] == "boolean", "open_text: save_whole_unit is an explicit boolean");
+            Check(Tools.NotPagedError.Contains("Nothing was saved") && Tools.NotPagedError.Contains("save_whole_unit: true") && Tools.NotPagedError.Contains("doctor --no-text"), "open_text: an unpaged view is refused and says how to ask for the whole unit");
+
+            // 10 (finding 8): 430 only from Responsa's own dialog text, never from the tool's messages
+            Check(!SaveQuota.Is430("Responsa: the range-marking window did not take the range 430-449"), "430: the tool's own message with 430 and 'Responsa' is not it");
+            Check(!SaveQuota.Is430("Responsa 29.0.0.0 did not save to the tool's path (save command 32836 ...) results 430-431"), "430: a tool message naming results 430-431 is not it");
+            var d430 = Ui.DialogError("Responsa did not save: ", "תקלה פנימית מס' 430");
+            Check(d430 is Responsa430Error && ((Responsa430Error)d430).DialogText == "תקלה פנימית מס' 430" && d430.Message.StartsWith("Responsa did not save: "), "430: Responsa's dialog text becomes Responsa430Error");
+            Check(!(Ui.DialogError("Responsa did not save: ", "הדיסק מלא") is Responsa430Error), "430: another dialog text is a plain error");
+            Check(!(Ui.DialogError("Responsa refused to save: ", "שגיאה מס' 4300: תקלה") is Responsa430Error), "430: 4300 is not 430");
+            Check(!((ToolError)new StuckError("Responsa: did not take the range 430-449") is Responsa430Error), "430: a StuckError stays a StuckError (the instance is restarted)");
+
+            // 11 (finding 9): a page down that did not move is the end only at the view's end
+            var at0 = new Ui.TextScroll { Pos = 0, Max = 60 }; var at29 = new Ui.TextScroll { Pos = 29, Max = 60 }; var end = new Ui.TextScroll { Pos = 60, Max = 60 };
+            Check(!SaveParse.EndReached(at29, at29), "paging: stuck in the middle (did not move, not at the end) is not complete");
+            Check(!SaveParse.EndReached(at0, null), "paging: no scroll bar after a page down is not complete");
+            Check(SaveParse.EndReached(end, end), "paging: at the end is complete");
+            Check(!SaveParse.EndReached(at29, new Ui.TextScroll { Pos = 29, Max = 29 }), "paging: the end moved up to where the view is (Max changed): not taken as complete");
+            string stuck = Tools.More(false, false, false, 2600, 5000, true);
+            Check(stuck.Contains("stopped scrolling") && stuck.Contains("will not get more") && !stuck.Contains("ask for more"), "paging: a stuck view's `more` does not ask for a larger max_chars (" + stuck + ")");
+
+            // 12 (finding 11): a block entry counts only for the month and year of a day in the window
+            var pilot = SaveQuota.Parse("[FileSavingParams]\r\nReport=" + PilotBlocked + "\r\n", today);
+            Check(pilot.Blocked && pilot.BlockInWindow, "block month: the pilot's 991126 on 30.11 is in the window: blocked");
+            var oldBlock = SaveQuota.Parse("[FileSavingParams]\r\nReport=991026800000,2911261000,\r\n", today);
+            Check(!oldBlock.Blocked && oldBlock.State == "ok" && oldBlock.BlockEntry && !oldBlock.BlockInWindow && oldBlock.Note.Contains("old block entry"),
+                "block month: an October block entry plus a save on 29.11 is not a block on 30.11 (" + oldBlock.State + ": " + oldBlock.Note + ")");
+            Check(SaveQuota.Parse("[FileSavingParams]\r\nReport=991125800000,2911261000,\r\n", today).State == "ok", "block month: November of another year is not this November");
+            Check(SaveQuota.Parse("[FileSavingParams]\r\nReport=991126800000,0112261000,\r\n", new DateTime(2026, 12, 3)).Blocked, "block month: on 3.12 the window (27.11-3.12) still has November: blocked");
+            Check(!SaveQuota.Parse("[FileSavingParams]\r\nReport=991126800000,0712261000,\r\n", new DateTime(2026, 12, 8)).Blocked, "block month: on 8.12 the window (2-8.12) has no November: not blocked");
+            Check(SaveQuota.BlockMonthInWindow(12, 2025, new DateTime(2026, 1, 3)) && !SaveQuota.BlockMonthInWindow(12, 2025, new DateTime(2026, 1, 8)), "block month: the window crosses a year");
+
+            // 13 (finding 6): too many results and a query error are not 'no results'
+            Check(Tools.Refusal(new List<string> { "נמצאו מעל 32000 תוצאות. אנא צמצם את החיפוש" }) == "too_many_results", "search: more than 32,000 is too_many_results");
+            Check(Tools.Refusal(new List<string> { "שגיאה בהגדרת השאילתה: מילה יכולה להכיל אותיות עבריות וספרות בלבד" }) == "שגיאה בהגדרת השאילתה: מילה יכולה להכיל אותיות עבריות וספרות בלבד", "search: a syntax error is a query_error, verbatim");
+            Check(Tools.Refusal(new List<string> { "מידע: לא נמצאה כל תוצאה!\nשים לב: החיפוש מוגבל לספרים." }) == null, "search: 'לא נמצאה כל תוצאה' is a real 0");
+            Check(Tools.Refusal(new List<string>()) == null && Tools.Refusal(null) == null, "search: no message is a plain 0");
+
+            // 6. max_chars has a minimum of 500 (the skill says so)
+            var defs = ToolDefs.Build(null);
+            var mc = (Dictionary<string, object>)((Dictionary<string, object>)defs.First(d => d.Name == "open_text").Schema["properties"])["max_chars"];
+            Check(Convert.ToInt32(mc["minimum"]) == 500, "open_text: max_chars minimum is 500");
         }
 
         // ---- IT-871: a slow save is never taken for "saved elsewhere"; every round has its own path; the exists prompt

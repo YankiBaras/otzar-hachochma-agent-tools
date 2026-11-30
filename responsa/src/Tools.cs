@@ -143,11 +143,28 @@ namespace ResponsaMcp
                 r["save_quota"] = Quota().Report();   // IT-933: read only
                 r["open_searches"] = searches.Select(s => (object)new Dictionary<string, object> { { "search_id", s.Id }, { "query", s.Query }, { "total", s.Total } }).ToList();
                 r["startup"] = inst.StartupLog.ToList();
-                var kept = inst.KeptBackups();
-                if (kept.Count > 0) r["kept_workspace_backups"] = kept;
+                // IT-934: the count and the folder only (a pilot had 35 paths in every status); doctor lists them
+                foreach (var kv in KeptSummary(inst.KeptBackups(), inst.KeptFolder)) r[kv.Key] = kv.Value;
                 return (object)r;
             });
         }
+
+        /// <summary>
+        /// IT-934: kept workspace copies in `status`: how many and where, never every path (a pilot had 35, which cost the
+        /// agent's context on every call). They are the user's workspace history and are never deleted by the tool
+        /// (WorkspaceGuard); `responsa-mcp.exe doctor` lists each path.
+        /// </summary>
+        public static Dictionary<string, object> KeptSummary(IList<string> kept, string folder)
+        {
+            var r = new Dictionary<string, object>();
+            if (kept == null || kept.Count == 0) return r;
+            r["kept_workspace_backups"] = kept.Count;
+            r["kept_workspace_backups_folder"] = folder;
+            return r;
+        }
+
+        /// <summary>IT-934: the kept copies' paths, for `doctor`.</summary>
+        public List<string> KeptBackups() { return inst.KeptBackups(); }
 
         /// <summary>
         /// IT-785: the Responsa version and the workspace file, without starting the instance (used by `doctor`, so it is
@@ -228,6 +245,21 @@ namespace ResponsaMcp
             return messages != null && messages.Any(m => m != null && m.Contains("מוגבל לספרים"));
         }
 
+        /// <summary>
+        /// IT-934 (finding 6): why a search that opened no results window found nothing. "too_many_results" (Responsa's
+        /// "נמצאו מעל 32000 תוצאות"), Responsa's first message when it did not run the query (a syntax error such as
+        /// "שגיאה בהגדרת השאילתה" or a distance error), or null for a real "no results" ("לא נמצאה כל תוצאה") or no message.
+        /// </summary>
+        public static string Refusal(IList<string> messages)
+        {
+            if (messages == null || messages.Count == 0) return null;
+            var tooMany = new System.Text.RegularExpressions.Regex(@"מעל\s*32[,.]?000");
+            if (messages.Any(m => m != null && tooMany.IsMatch(m))) return "too_many_results";
+            if (messages.Any(m => m != null && m.Contains("לא נמצאה כל תוצאה"))) return null;
+            var first = messages.FirstOrDefault(m => !string.IsNullOrWhiteSpace(m));
+            return first == null ? null : first.Trim();
+        }
+
         public object Search(string query, int allDatabases, List<string> books, int limit, int timeoutSec)
         {
             CheckScope(allDatabases, books);
@@ -299,7 +331,23 @@ namespace ResponsaMcp
                 }
                 if (outcome.Breakdown.Count > 0)
                     r["by_database"] = outcome.Breakdown.OrderByDescending(kv => kv.Value).Select(kv => (object)new Dictionary<string, object> { { "database", kv.Key }, { "results", kv.Value } }).ToList();
-                if (outcome.Window == IntPtr.Zero) { r["total"] = 0; return (object)r; }
+                if (outcome.Window == IntPtr.Zero)
+                {
+                    // IT-934 (finding 6): "too many results" and a query error are not "no results"
+                    string refused = r.ContainsKey("hint") ? null : Refusal(outcome.Messages);
+                    if (refused == "too_many_results")
+                    {
+                        r["too_many_results"] = true;
+                        r["note"] = "Responsa refused the search: more than 32,000 results. This is not 'no results'; narrow the query.";
+                    }
+                    else if (refused != null)
+                    {
+                        r["query_error"] = refused;
+                        r["note"] = "Responsa did not run the query (see query_error). This is not 'no results'; fix the query.";
+                    }
+                    else r["total"] = 0;
+                    return (object)r;
+                }
 
                 var st = new SearchState { Id = nextSearchId++, Query = ranAs ?? query, Total = outcome.Total, Window = outcome.Window };
                 searches.Add(st);
@@ -337,11 +385,11 @@ namespace ResponsaMcp
                 items = SaveParse.ParseResults(SaveParse.ReadSaved(saved), out q);
             }
             catch (WindowGone) { searches.Remove(st); throw; }
-            catch (ToolError e)
+            catch (Responsa430Error e)
             {
-                // IT-933: results saves are not counted, but a version may still refuse them while text saving is blocked
-                if (!SaveQuota.Is430(e.Message)) throw;
-                throw new QuotaError(Quota().Explain430(e.Message));
+                // IT-933: results saves are not counted, but a version may still refuse them while text saving is blocked.
+                // IT-934 (finding 8): only Responsa's own dialog text marks 430, never the tool's own messages.
+                throw new QuotaError(Quota().Explain430(e.DialogText));
             }
             finally { DeleteSaves(path); }
             // IT-793: the save carries each result's real number. Anything but exactly from..to (marks of an earlier
@@ -386,7 +434,15 @@ namespace ResponsaMcp
         /// Before every save the counter is read: a save that could reach the limit is not made. What each save added is
         /// measured (counter before and after), never assumed.
         /// </summary>
-        public object OpenText(string reference, int maxChars, int timeoutSec)
+        public object OpenText(string reference, int maxChars, int timeoutSec) { return OpenText(reference, maxChars, timeoutSec, false); }
+
+        /// <summary>IT-934 (finding 7): what open_text says when this version's text view cannot be paged.</summary>
+        public const string NotPagedError = "this Responsa version's text view could not be paged, so the tool cannot save only the start of the text. "
+            + "Nothing was saved. Saving the whole unit at once counts all of it against Responsa's weekly text-save quota, and its size is not known beforehand. "
+            + "Prefer search snippets and get_results. Only if the user needs this text, call open_text again with save_whole_unit: true. "
+            + "Please report this with the output of responsa-mcp.exe doctor --no-text.";
+
+        public object OpenText(string reference, int maxChars, int timeoutSec, bool wholeUnit)
         {
             return Op(delegate ()
             {
@@ -399,7 +455,7 @@ namespace ResponsaMcp
                 var paths = new List<string>();
                 var pages = new List<string>();
                 string text = null, title = null, firstHeader = null, lastHeader = null, how, stopped = null;
-                bool complete = false, capped = false; long estimatedTotal = -1; long added = 0; bool addedKnown = q0.Known;
+                bool complete = false, capped = false, pagingStopped = false; long estimatedTotal = -1; long added = 0; bool addedKnown = q0.Known;
                 long lastDelta = -1; int chars1 = 0;
                 SaveQuota qNow = q0;
                 // one save of `command` (window or all), guarded by the counter and measured by it
@@ -417,15 +473,13 @@ namespace ResponsaMcp
                             return command == Ids.TextSaveAll ? Ui.SaveText((uint)pid, t.Window, path) : Ui.SaveTextWindow((uint)pid, t.Window, path);
                         }, 150000);
                     }
-                    catch (ToolError e)
-                    {
-                        if (!SaveQuota.Is430(e.Message)) throw;
-                        throw new QuotaError(Quota().Explain430(e.Message));
-                    }
+                    catch (Responsa430Error e) { throw new QuotaError(Quota().Explain430(e.DialogText)); }   // IT-934 (finding 8)
                     string content = SaveParse.ReadSaved(saved);
                     qNow = Quota();
                     long delta = before.Known && qNow.Known && qNow.Today == before.Today ? qNow.Used - before.Used : -1;
                     if (delta < 0) addedKnown = false; else { added += delta; lastDelta = delta; }
+                    // IT-934: a file with no text (only the closing asterisks) is never a page or a result
+                    if (SaveParse.SavedNothing(content)) throw EmptySave(reference, qNow);
                     return content;
                 };
                 try
@@ -444,18 +498,29 @@ namespace ResponsaMcp
                         if (down != null && down.Pos > start.Pos && !down.AtEnd) pageLines = probeLines = down.Pos - start.Pos;
                         // a text of under two pages stops the page down at its end: the page height measured before
                         else if (down != null && down.AtEnd && pageLines >= down.Pos - start.Pos) probeLines = pageLines;
-                        sc = ui.Run(delegate () { return Ui.ScrollTop((uint)pid, t.Window, start.View); }, 15000);
-                        if (sc != null && sc.Pos != start.Pos) sc = null;   // not back at the start: never save a middle part as the start
+                        var back = ui.Run(delegate () { return Ui.ScrollTop((uint)pid, t.Window, start.View); }, 15000);
+                        // IT-934 (finding 7): not back at the start is an error, never a "הכל" save: that saved the whole
+                        // unit whatever max_chars was. Nothing has been saved yet; the instance is restarted.
+                        if (back == null || back.Pos != start.Pos)
+                            throw new StuckError("the text view did not scroll back to its start after measuring a page (at line " + (back != null ? back.Pos.ToString() : "unknown") + " of " + start.Max + "); nothing was saved");
+                        sc = back;
                     }
-                    if (sc == null || (probeLines > 0 && SaveParse.AllAtOnce(sc.Max, probeLines, maxChars)))
+                    if (sc == null)
                     {
-                        // decided before any save (review round 1): the whole text, either a short one that max_chars covers
-                        // (one "הכל" counts less than its pages), or a view that could not be paged (another version; as
-                        // before IT-933; its estimate is a guess and can be low: then Responsa's 430, explained, is the backstop)
-                        bool shortText = sc != null;
-                        long allEst = shortText ? Math.Max(SaveQuota.FirstPageEstimate, (long)(sc.Max + probeLines) * SaveParse.CharsPerLine * 4) : SaveQuota.FirstPageEstimate * 4;
+                        // IT-934 (finding 7): a view that cannot be paged (no readable scroll bar; seen on no version so far).
+                        // Its size is unknown, so it is saved whole only when the caller asked for it explicitly.
+                        if (!wholeUnit) throw new ToolError(NotPagedError);
+                        text = SaveParse.ParseText(save(Ids.TextSaveAll, SaveQuota.FirstPageEstimate * 4), out title);
+                        how = "all (this Responsa's text view could not be paged; save_whole_unit: true)";
+                        complete = true;
+                    }
+                    else if (probeLines > 0 && SaveParse.AllAtOnce(sc.Max, probeLines, maxChars))
+                    {
+                        // decided before any save (review round 1): a short text that max_chars covers (one "הכל" counts less
+                        // than its pages). Its estimate comes from the view's size (Max), measured before anything was saved.
+                        long allEst = Math.Max(SaveQuota.FirstPageEstimate, (long)(sc.Max + probeLines) * SaveParse.CharsPerLine * 4);
                         text = SaveParse.ParseText(save(Ids.TextSaveAll, allEst), out title);
-                        how = shortText ? "all (a short text that max_chars covers: one save counts least)" : "all (this Responsa's text view could not be paged)";
+                        how = "all (a short text that max_chars covers: one save counts least)";
                         complete = true;
                     }
                     else
@@ -472,7 +537,8 @@ namespace ResponsaMcp
                             if (text.Length >= maxChars) break;
                             var prev = sc;
                             sc = ui.Run(delegate () { return Ui.PageDown((uint)pid, t.Window, prev.View); }, 15000);
-                            if (sc == null || sc.Pos <= prev.Pos) { complete = sc != null; break; }
+                            // IT-934 (finding 9): a page down that did not move is the end only if the view is at its end
+                            if (sc == null || sc.Pos <= prev.Pos) { complete = SaveParse.EndReached(prev, sc); if (!complete) pagingStopped = true; break; }
                             if (pages.Count == 1 && !sc.AtEnd)
                             {
                                 // the first page down tells how many lines a page is: the size of the text, and whether the
@@ -495,6 +561,8 @@ namespace ResponsaMcp
                     foreach (var p in paths) DeleteSaves(p);
                     ui.Run(delegate () { Ui.CloseWindow((uint)pid, t.Window); return 0; }, 15000);
                 }
+                // IT-934: never an empty text as a result, whichever way it was saved
+                if (SaveParse.IsBlank(text)) throw EmptySave(reference, Quota());
                 var r = new Dictionary<string, object>();
                 r["reference"] = reference;
                 foreach (var kv in SourceFields(t.Title, title, t.Chosen, t.Candidates, t.Names)) r[kv.Key] = kv.Value;
@@ -508,11 +576,7 @@ namespace ResponsaMcp
                     r["truncated"] = true;
                     if (complete) r["chars_total"] = text.Length;
                     else if (estimatedTotal > 0) r["chars_total_estimate"] = estimatedTotal;
-                    r["more"] = complete
-                        ? "the text is longer than max_chars"
-                        : capped && text.Length < maxChars
-                            ? "only the first " + MaxTextPages + " pages of this long text were saved (" + text.Length + " chars), the most one call saves; the rest was not saved. Responsa counts every saved text against a weekly quota: quote from what is here, or search for the part you need."
-                            : "only the start of the text was saved (" + text.Length + " chars). Responsa counts every saved text against a weekly quota, so ask for more (a larger max_chars) only if it is needed.";
+                    r["more"] = More(complete, capped, stopped != null, Math.Min(text.Length, maxChars), maxChars, pagingStopped);
                 }
                 else r["chars_total"] = text.Length;
                 if (stopped != null) r["quota_stop"] = stopped;
@@ -526,6 +590,70 @@ namespace ResponsaMcp
                 string warn = qNow.Warning();
                 if (warn != null) r["quota_warning"] = warn;
                 return (object)r;
+            });
+        }
+
+        /// <summary>
+        /// The `more` line of a truncated open_text. IT-934 (IT-933 review round 2): a call that stopped because of the
+        /// quota (`quota_stop`) never suggests a larger max_chars; that would only reach the quota.
+        /// </summary>
+        internal static string More(bool complete, bool capped, bool quotaStopped, int chars, int maxChars) { return More(complete, capped, quotaStopped, chars, maxChars, false); }
+
+        /// <summary>IT-934 (finding 9): `pagingStopped`: the view stopped scrolling before its end; a larger max_chars cannot help.</summary>
+        internal static string More(bool complete, bool capped, bool quotaStopped, int chars, int maxChars, bool pagingStopped)
+        {
+            if (quotaStopped)
+                return "only the start of the text was saved (" + chars + " chars): the call stopped because the next page could reach Responsa's weekly text-save quota (see quota_stop). "
+                    + "The rest was not saved. Do not ask again with a larger max_chars; quote from what is here, or use search snippets.";
+            if (complete) return "the text is longer than max_chars";
+            if (pagingStopped)
+                return "only the start of the text was saved (" + chars + " chars): Responsa's text view stopped scrolling before the end of the text, so the rest could not be saved. "
+                    + "A larger max_chars will not get more; quote from what is here, or search for the part you need.";
+            if (capped && chars < maxChars)
+                return "only the first " + MaxTextPages + " pages of this long text were saved (" + chars + " chars), the most one call saves; the rest was not saved. Responsa counts every saved text against a weekly quota: quote from what is here, or search for the part you need.";
+            return "only the start of the text was saved (" + chars + " chars). Responsa counts every saved text against a weekly quota, so ask for more (a larger max_chars) only if it is needed.";
+        }
+
+        /// <summary>
+        /// IT-934: Responsa saved a file with no text. When the counter shows the quota blocked, that is Responsa's refusal
+        /// (it writes the asterisks and says "הקובץ נשמר" before or instead of error 430): a QuotaError that says so.
+        /// Otherwise an error that names the quota as the likely cause and asks for a report. Never a result.
+        /// </summary>
+        internal static ToolError EmptySave(string reference, SaveQuota q)
+        {
+            if (q != null && q.Blocked)
+                return new QuotaError("Responsa saved no text for '" + reference + "' (a file with only its closing asterisks): " + q.CheckSave(0));
+            string usage = q != null && q.Known && q.State != "none" ? " The counter shows " + q.UsedText() + " used in the last 7 days." : "";
+            return new ToolError("Responsa saved no text for '" + reference + "' (an empty file, or only its closing asterisks); nothing was returned. "
+                + "Responsa does this when it refuses a text save because its weekly text-save quota is used up (internal error 430), but the counter read now does not show that "
+                + "(state: " + (q != null ? q.State : "not read") + ")." + usage + " Do not retry; please report this with the output of responsa-mcp.exe doctor --no-text.");
+        }
+
+        /// <summary>
+        /// IT-934: for `doctor`: opens a short text WITHOUT saving it (nothing is counted against the quota), finds the text
+        /// save commands by their menu text in its window, and closes it. Returns name -> how each was found.
+        /// </summary>
+        public Dictionary<string, object> CheckTextMenu(string reference)
+        {
+            return Op(delegate ()
+            {
+                int pid = (int)inst.Pid;
+                var t = ui.Run(delegate () { return Ui.OpenReference((uint)pid, reference, 30); }, 60000);
+                try
+                {
+                    return ui.Run(delegate ()
+                    {
+                        Ui.Activate((uint)pid, t.Window);
+                        var r = new Dictionary<string, object>();
+                        foreach (var c in new[] { Ids.TextSaveAllCmd, Ids.TextSaveWindowCmd })
+                        {
+                            var how = MenuCommands.Resolve((uint)pid, c);
+                            r[c.Name] = how.How;
+                        }
+                        return r;
+                    }, 15000);
+                }
+                finally { ui.Run(delegate () { Ui.CloseWindow((uint)pid, t.Window); return 0; }, 15000); }
             });
         }
 

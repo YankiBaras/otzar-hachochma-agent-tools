@@ -1,6 +1,8 @@
 // IT-780: responsa-mcp.exe entry point.
 //   responsa-mcp.exe            MCP server on stdin/stdout (what MCP clients run)
 //   responsa-mcp.exe doctor     start the private instance, run a control search, print a report, stop
+//   responsa-mcp.exe doctor --no-text   IT-934: the same without open_text, so nothing is counted against Responsa's
+//                               weekly text-save quota
 //   responsa-mcp.exe version
 using System;
 using System.Collections.Generic;
@@ -42,10 +44,17 @@ namespace ResponsaMcp
             };
             AppDomain.CurrentDomain.ProcessExit += delegate { shutdown(); };
 
-            if (cmd == "doctor") { try { return Doctor(tools, argv.Length > 1 ? argv[1] : "#שבת [1:2] #חנוכה"); } finally { shutdown(); } }
-            if (cmd != "serve") { Console.Error.WriteLine("usage: responsa-mcp.exe [doctor [query] | version]"); return 2; }
+            if (cmd == "doctor")
+            {
+                bool noText; string query;
+                if (!DoctorArgs(argv, out noText, out query)) { Console.Error.WriteLine(Usage); return 2; }
+                try { return Doctor(tools, query, noText); } finally { shutdown(); }
+            }
+            if (cmd != "serve") { Console.Error.WriteLine(Usage); return 2; }
 
             var server = new McpServer(ToolDefs.Build(tools), Console.Error);
+            // IT-934: the instructions name the version installed here (read from RESPONSA.exe, nothing is started)
+            server.ResponsaVersion = delegate { var ins = Install.Find(); return ins.Version == "?" ? null : "Responsa " + ins.Version; };
             var stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
             var stdout = Console.OpenStandardOutput();
             var utf8 = new UTF8Encoding(false);
@@ -62,7 +71,26 @@ namespace ResponsaMcp
             return 0;
         }
 
-        static int Doctor(Tools tools, string query)
+        const string Usage = "usage: responsa-mcp.exe [doctor [--no-text] [query] | version]";
+        const string DefaultQuery = "#שבת [1:2] #חנוכה";
+        const string DoctorText = "בבלי ברכות ב א";
+
+        /// <summary>IT-934: doctor's arguments: an optional --no-text and an optional query, in either order.</summary>
+        internal static bool DoctorArgs(string[] argv, out bool noText, out string query)
+        {
+            noText = false; query = null;
+            for (int i = 1; i < argv.Length; i++)
+            {
+                string a = argv[i];
+                if (string.Equals(a, "--no-text", StringComparison.OrdinalIgnoreCase)) { noText = true; continue; }
+                if (a.StartsWith("--") || query != null) return false;
+                query = a;
+            }
+            if (query == null) query = DefaultQuery;
+            return true;
+        }
+
+        static int Doctor(Tools tools, string query, bool noText)
         {
             var o = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
             try
@@ -71,17 +99,39 @@ namespace ResponsaMcp
                 o.WriteLine("status: " + McpServer.Serialize(tools.Status()));
                 var search = tools.Search(query, 1, null, 3, 180) as Dictionary<string, object>;
                 o.WriteLine("search: " + McpServer.Serialize(search));
+                // IT-934: the save commands by their menu text. The text is opened and closed, never saved: nothing counted.
+                bool menuFailed = false;
+                try { o.WriteLine("text_menu: " + McpServer.Serialize(tools.CheckTextMenu(DoctorText))); }
+                catch (ToolError e) { menuFailed = true; o.WriteLine("text_menu: ERROR: " + e.Message); }
                 // IT-933: one page of a short text; skipped, not failed, when Responsa's weekly save quota does not allow it
-                try { o.WriteLine("open_text: " + Trim(McpServer.Serialize(tools.OpenText("בבלי ברכות ב א", 600, 30)))); }
-                catch (QuotaError e) { o.WriteLine("open_text: skipped: " + e.Message); }
+                if (noText) o.WriteLine("open_text: skipped (--no-text: no text saved, nothing counted against Responsa's weekly text-save quota)");
+                else
+                {
+                    try { o.WriteLine("open_text: " + Trim(McpServer.Serialize(tools.OpenText(DoctorText, 600, 30)))); }
+                    catch (QuotaError e) { o.WriteLine("open_text: skipped: " + e.Message); }
+                }
+                o.WriteLine("save_commands: " + McpServer.Serialize(MenuCommands.Last));   // IT-934: how each save command was found
+                if (MenuCommands.Unmatched.Count > 0) o.WriteLine("menus_not_matched: " + McpServer.Serialize(MenuCommands.Unmatched));
                 o.WriteLine("save_dialog: " + Ui.LastSave);   // IT-827: which Save As window this version showed
+                Kept(o, tools);
                 // IT-868: Responsa's error 15 in the control search is a failure, not a pass with 0 results
                 if (search != null && search.ContainsKey("hint")) { o.WriteLine("ERROR: " + search["hint"]); return 1; }
-                return 0;
+                return menuFailed ? 1 : 0;
             }
-            catch (ToolError e) { o.WriteLine("ERROR: " + e.Message); o.WriteLine("save_dialog: " + Ui.LastSave); Windows(o); return 1; }
+            catch (ToolError e) { o.WriteLine("ERROR: " + e.Message); o.WriteLine("save_dialog: " + Ui.LastSave); Windows(o); Kept(o, tools); return 1; }
             // IT-827: anything else is reported too, never a raw exception without the context above
             catch (Exception e) { o.WriteLine("ERROR (internal): " + e.GetType().Name + ": " + e.Message); o.WriteLine("save_dialog: " + Ui.LastSave); Windows(o); return 1; }
+        }
+
+        /// <summary>IT-934: every kept workspace copy, by path (status gives only their count and folder).</summary>
+        static void Kept(StreamWriter o, Tools tools)
+        {
+            try
+            {
+                var kept = tools.KeptBackups();
+                if (kept.Count > 0) o.WriteLine("kept_workspace_backups: " + McpServer.Serialize(kept));
+            }
+            catch { }
         }
 
         /// <summary>

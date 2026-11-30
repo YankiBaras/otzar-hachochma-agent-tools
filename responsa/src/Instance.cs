@@ -255,6 +255,8 @@ namespace ResponsaMcp
 
         /// <summary>Kept-aside copies of the editor's workspace file (see WorkspaceGuard), for `status`.</summary>
         public List<string> KeptBackups() { return WorkspaceGuard.KeptAside(guardDir); }
+        /// <summary>IT-934: the folder the kept copies are in (named in `status` instead of every path).</summary>
+        public string KeptFolder { get { return guardDir; } }
 
         /// <summary>
         /// The guard's view of the processes. Every editor's Responsa is opened (handle kept) when first seen, so its

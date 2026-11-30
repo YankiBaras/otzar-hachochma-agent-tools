@@ -77,6 +77,13 @@ namespace ResponsaMcp
         [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
         [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+        // IT-934: the frame's menu bar, read only (nothing is opened, chosen or changed), to find a command id by its text
+        [DllImport("user32.dll")] public static extern IntPtr GetMenu(IntPtr h);
+        [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr menu);
+        [DllImport("user32.dll")] public static extern IntPtr GetSubMenu(IntPtr menu, int pos);
+        [DllImport("user32.dll")] public static extern uint GetMenuItemID(IntPtr menu, int pos);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetMenuString(IntPtr menu, uint item, StringBuilder s, int n, uint flags);
+        public const uint MF_BYPOSITION = 0x400;
         const uint SMTO_ABORTIFHUNG = 0x0002;
         public const uint DESKTOP_ALL = 0x01FF;
         const uint PROC_VM = 0x0008 | 0x0010 | 0x0020 | 0x0400;

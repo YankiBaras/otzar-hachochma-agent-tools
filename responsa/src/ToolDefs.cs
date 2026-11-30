@@ -60,8 +60,9 @@ namespace ResponsaMcp
                     Schema = Obj(new Dictionary<string, object> {
                         { "reference", Str(120, "Reference in Hebrew, no commas; quotation marks optional (רמבם, שוע).") },
                         { "max_chars", Int(500, Tools.MaxTextChars, "Maximum characters of text to save and return (default " + Tools.DefaultTextChars + "). Responsa counts what is saved against its weekly quota: ask for more only when needed.") },
-                        { "timeout_sec", Int(5, 120, "Default 30.") } }, "reference"),
-                    Run = a => t.OpenText((string)a["reference"], I(a, "max_chars", Tools.DefaultTextChars), I(a, "timeout_sec", 30)) },
+                        { "timeout_sec", Int(5, 120, "Default 30.") },
+                        { "save_whole_unit", Bool("Only after an error that says this Responsa version's text view could not be paged: true saves the whole unit at once, which Responsa counts in full against its weekly quota. Never needed otherwise.") } }, "reference"),
+                    Run = a => t.OpenText((string)a["reference"], I(a, "max_chars", Tools.DefaultTextChars), I(a, "timeout_sec", 30), a.ContainsKey("save_whole_unit") && (bool)a["save_whole_unit"]) },
                 new ToolDef {
                     Name = "close_windows",
                     Description = "Close all result and text windows in the tool's private Responsa instance (housekeeping; search_ids become invalid).",

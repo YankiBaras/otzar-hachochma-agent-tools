@@ -240,6 +240,36 @@ namespace ResponsaMcp
             return max > 0 && lines > 0 && (long)(max + lines) * CharsPerLine <= maxChars;
         }
 
+        /// <summary>
+        /// IT-934 (finding 9, Itamar Levi's review): after a page down that did not move the view, whether the text was
+        /// saved to its end: only when the view is at its end (before or now). A view that stopped short of its end (it did
+        /// not move within 3 s) is not the end: the text is truncated, never "complete" with a partial chars_total.
+        /// </summary>
+        public static bool EndReached(Ui.TextScroll prev, Ui.TextScroll now)
+        {
+            if (prev != null && prev.AtEnd) return true;
+            return now != null && prev != null && now.AtEnd && now.Pos == prev.Pos && now.Max == prev.Max;
+        }
+
+        /// <summary>
+        /// IT-934: true when a text has nothing but whitespace and '*'. A pilot on Responsa 34 found that when Responsa
+        /// refuses a text save (error 430, its weekly quota), it still writes the file with only its closing line of
+        /// asterisks and says "הקובץ נשמר". Such a text is never a result. A real text with a line of asterisks in it
+        /// (a section break) has other characters too, so it is not blank.
+        /// </summary>
+        public static bool IsBlank(string text)
+        {
+            foreach (char c in text ?? "") if (!char.IsWhiteSpace(c) && c != '*') return false;
+            return true;
+        }
+
+        /// <summary>IT-934: a saved text file (page or whole) that holds no text: empty, or only its title and asterisks.</summary>
+        public static bool SavedNothing(string saved)
+        {
+            string title;
+            return IsBlank(ParseText(saved ?? "", out title));
+        }
+
         /// <summary>Text file: source title, a line of '=', the text, and a closing line of '*'.</summary>
         public static string ParseText(string text, out string title)
         {

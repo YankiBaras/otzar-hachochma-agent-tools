@@ -20,6 +20,13 @@ namespace ResponsaMcp
         public const int TextSaveAll = 32836;
         // IT-933 (menu read on Responsa 29): קובץ → שמור → "הקטע הנבחר" 32828, "חלון" 32834, "הכל" 32836
         public const int TextSaveWindow = 32834;
+        // IT-934: the save commands are found by their menu text in the active window's menu (MenuCommands.Resolve);
+        // the ids above are the fallback, measured on Responsa 29
+        public static readonly MenuCommand TextSaveAllCmd = new MenuCommand("text_save_all", TextSaveAll, "שמור", "הכל");
+        public static readonly MenuCommand TextSaveWindowCmd = new MenuCommand("text_save_window", TextSaveWindow, "שמור", "חלון");
+        // measured on 29 (doctor --no-text): results window: קובץ → שמור → "הכל (המסומנים)" 32837, תצוגה → "סמן טווח" 33438
+        public static readonly MenuCommand ResultsSaveCmd = new MenuCommand("results_save_marked", SaveAllMarked, "שמור", "הכל (המסומנים)");
+        public static readonly MenuCommand MarkRangeCmd = new MenuCommand("results_mark_range", MarkRange, "סמן טווח");
         // search dialog
         public const int AdvancedType = 1209, AdvQuery = 1233, AllDatabases = 1024, RunSearch = 1;
         // "סימון טווח תוצאות"
@@ -95,6 +102,8 @@ namespace ResponsaMcp
         public static void Dismiss(IntPtr d)
         {
             string fatal = FatalText(d);
+            // IT-934 (finding 8): an error box that is Responsa's 430 is the quota, not left for a restart's message only
+            if (fatal != null && SaveQuota.Is430(fatal)) throw new Responsa430Error("Responsa reported: ", fatal);
             if (fatal != null) throw new FatalDialogError(fatal);
             int ok = -1, no = -1;
             foreach (var k in Win.Kids(d))
@@ -159,6 +168,16 @@ namespace ResponsaMcp
         /// <summary>IT-892: the last DescribeWindows, for `doctor` (the instance may be restarted before it prints).</summary>
         public static string LastWindows;
         static string Short(string s) { s = (s ?? "").Replace("\r", " ").Replace("\n", " ").Trim(); return s.Length > 80 ? s.Substring(0, 80) + "..." : s; }
+
+        /// <summary>
+        /// IT-934 (finding 8): the error for a Responsa dialog's own text: Responsa430Error when that text is Responsa's
+        /// error 430, otherwise a ToolError. Only this, never a match on a final message, marks 430.
+        /// </summary>
+        public static ToolError DialogError(string prefix, string dialogText)
+        {
+            if (SaveQuota.Is430(dialogText)) return new Responsa430Error(prefix, dialogText);
+            return new ToolError(prefix + dialogText);
+        }
 
         /// <summary>MFC error boxes (title "RESPONSA", e.g. "Encountered an improper argument.") mean the instance is no longer reliable.</summary>
         static string FatalText(IntPtr d)
@@ -585,7 +604,7 @@ namespace ResponsaMcp
             ApplyRange(pid, 1, total, Ids.RangeUnmark);
             ApplyRange(pid, from, to, Ids.RangeMark);
             if (Win.Send(MdiClient(pid), Native.WM_MDIGETACTIVE, 0, 0) != window) throw new StuckError("the Responsa results window is no longer the active one");
-            return SaveVia(pid, Ids.SaveAllMarked, path);
+            return SaveVia(pid, Ids.ResultsSaveCmd, path);
         }
 
         /// <summary>
@@ -596,8 +615,9 @@ namespace ResponsaMcp
         static void ApplyRange(uint pid, int from, int to, int action)
         {
             IntPtr r = Win.Dialogs(pid).FirstOrDefault(d => Win.Text(d).Contains("סימון טווח"));
-            if (r == Z) { Command(pid, Ids.MarkRange); r = WaitTitle(pid, "סימון טווח", 10000); }
-            if (r == Z) throw new StuckError("the Responsa range-marking window did not open");
+            Resolved how = null;
+            if (r == Z) { how = MenuCommands.Resolve(pid, Ids.MarkRangeCmd); Command(pid, how.Id); r = WaitTitle(pid, "סימון טווח", 10000); }
+            if (r == Z) throw new StuckError("the Responsa range-marking window did not open (command " + (how != null ? how.How : "?") + ")");
             foreach (int id in new[] { Ids.RangeFrom, Ids.RangeTo, Ids.RangeMark, Ids.RangeUnmark, Ids.RangeInvert }) Need(r, id, "range-marking window");
             Win.SetText(Win.Kid(r, Ids.RangeFrom), from.ToString());
             Win.SetText(Win.Kid(r, Ids.RangeTo), to.ToString());
@@ -634,7 +654,7 @@ namespace ResponsaMcp
             Activate(pid, window);
             if (Win.Send(MdiClient(pid), Native.WM_MDIGETACTIVE, 0, 0) != window)
                 throw new StuckError("the Responsa text window could not be made active. Windows of the private instance: " + DescribeWindows(pid));
-            return SaveVia(pid, Ids.TextSaveAll, path);
+            return SaveVia(pid, Ids.TextSaveAllCmd, path);
         }
 
         // ------------------------------------------------------------------ IT-933: saving a text page by page
@@ -688,7 +708,7 @@ namespace ResponsaMcp
             Activate(pid, window);
             if (Win.Send(MdiClient(pid), Native.WM_MDIGETACTIVE, 0, 0) != window)
                 throw new StuckError("the Responsa text window could not be made active. Windows of the private instance: " + DescribeWindows(pid));
-            return SaveVia(pid, Ids.TextSaveWindow, path);
+            return SaveVia(pid, Ids.TextSaveWindowCmd, path);
         }
 
         /// <summary>
@@ -764,6 +784,20 @@ namespace ResponsaMcp
         static bool LooksLikeFileDialog(IntPtr d)
         {
             return Win.Kids(d).Any(k => Win.Class(k) == "DUIViewWndClassName" || (Win.Class(k) == "Edit" && Win.Class(Native.GetParent(k)).StartsWith("ComboBox")));
+        }
+
+        /// <summary>IT-934: SaveVia with the command found by its menu text (MenuCommands), its errors naming how.</summary>
+        public static string SaveVia(uint pid, MenuCommand command, string path)
+        {
+            // IT-934: the id by the active window's menu text, else the one measured on 29; errors name which
+            var how = MenuCommands.Resolve(pid, command);
+            try { return SaveVia(pid, how.Id, path); }
+            catch (FatalDialogError) { throw; }
+            catch (Responsa430Error) { throw; }
+            catch (StuckError e) { throw new StuckError(e.Message + " (save command " + how.How + ")"); }
+            catch (WindowGone) { throw; }
+            catch (QuotaError) { throw; }
+            catch (ToolError e) { throw new ToolError(e.Message + " (save command " + how.How + ")"); }
         }
 
         /// <summary>
@@ -949,7 +983,7 @@ namespace ResponsaMcp
                     string msg = Win.DialogMessage(d);
                     // IT-871: the "הקובץ נשמר" box of an earlier, slow save can come now. Harmless (as in CheckNoMessage).
                     if (msg.Contains("הקובץ נשמר")) { Trace("late box before Save As: '" + Win.Text(d) + "'"); Dismiss(d); continue; }
-                    if (msg.Length > 0) { Dismiss(d); throw new ToolError("Responsa refused to save: " + msg); }
+                    if (msg.Length > 0) { Dismiss(d); throw DialogError("Responsa refused to save: ", msg); }
                 }
                 if (sv == Z) Thread.Sleep(150);
             }
@@ -1026,7 +1060,7 @@ namespace ResponsaMcp
                         if (boxAt < 0) boxAt = sw.Elapsed.TotalSeconds;
                         continue;
                     }
-                    if (msg.Length > 0) { Dismiss(d); throw new ToolError("Responsa did not save: " + msg); }
+                    if (msg.Length > 0) { Dismiss(d); throw DialogError("Responsa did not save: ", msg); }
                 }
                 if (reopening)
                 {

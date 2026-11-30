@@ -28,6 +28,9 @@ Lets an AI agent (Claude Code, Claude Desktop, or any MCP client) search and rea
      ```
 4. Install the skill: copy `skill\responsa` to `%USERPROFILE%\.claude\skills\`, or upload it as a skill in Claude.
 5. Check: `responsa-mcp.exe doctor` first prints the Responsa version, the workspace file it found, every Responsa install found and the environment Responsa will get (`install:`). It then starts the private instance, runs a control search, opens one text, prints how the Save As window went (`save_dialog:`) and stops. It takes about 15 seconds. When something fails on your Responsa version, send this output.
+   - **`responsa-mcp.exe doctor --no-text`** (IT-934) runs every check except saving a text, so it adds nothing to Responsa's weekly save quota (see below). **Use it to send a report.** Plain `doctor` saves one page of a short text (measured on 29: 1,457 of the quota). Both forms take an optional control query: `doctor --no-text "#שבת [1:2] #חנוכה"`.
+   - Both forms open one short text in the private instance **without saving it**, to find the save commands in that Responsa version's menus (`text_menu:`). `save_commands:` says how each save command was found (see "Command ids" below), and `menus_not_matched:` lists a menu in which one was not found.
+   - `doctor` also lists every kept workspace copy by path (`kept_workspace_backups:`); `status` gives only their number and folder.
    - When a step gets stuck, `doctor` also prints `windows:`: every visible window of the private instance as it was at that moment, with its title, window class and button labels, and the titles of its inner (MDI) windows (IT-892). No other text of a window is printed. The same list ends the tool's error message.
 
 The Responsa disk (Disk-on-Key) must be connected, exactly as when the user runs Responsa.
@@ -36,8 +39,8 @@ The Responsa disk (Disk-on-Key) must be connected, exactly as when the user runs
 
 | Tool | Does |
 |---|---|
-| `status` | Starts the private instance if needed; reports install, version (`responsa_version`, `version_tested`), every install found (`responsa_installs`, the one used marked), the workspace file it protects (`workspace_file`), whether Responsa's environment had to be completed (`environment`), open searches, and Responsa's weekly save quota (`save_quota`, IT-933). |
-| `search` | Advanced-syntax query. Returns the total, results per database, and the first results (source line + snippet), up to 50. Optional `books`: search only named books (see below). |
+| `status` | Starts the private instance if needed; reports install, version (`responsa_version`, `version_tested`), every install found (`responsa_installs`, the one used marked), the workspace file it protects (`workspace_file`), whether Responsa's environment had to be completed (`environment`), open searches, Responsa's weekly save quota (`save_quota`, IT-933), and the number and folder of kept workspace copies (`kept_workspace_backups`, `kept_workspace_backups_folder`; IT-934: never every path, a pilot had 35). |
+| `search` | Advanced-syntax query. Returns the total, results per database, and the first results (source line + snippet), up to 50. Optional `books`: search only named books (see below). IT-934: when Responsa refuses the search, the reply has `too_many_results: true` (more than 32,000) or `query_error` (Responsa's message), and no `total`; `total: 0` means no results. |
 | `get_results` | Another page of a search (≤ 50). The last 3 searches are kept. Each result has its real number `n` in the search. If Responsa's save holds anything but exactly the asked results, nothing is returned: the call fails and the instance is restarted (earlier `search_id`s are gone). |
 | `open_text` | One unit of text by reference (`בבלי ברכות כז ב`, `שוע אוח רסג`), up to `max_chars` (default 5,000, at most 60,000). Only that much is saved, page by page (IT-933): `saved`, `saved_part`, `truncated` and `save_quota` say what was saved and what Responsa counted. `source` is never empty. When several sources match, `candidates` (first 20) and `opened` name them. |
 | `close_windows` | Closes the result and text windows of the private instance. |
@@ -100,8 +103,16 @@ What the tool does:
 - **Stops before the limit.** Before each save it reads the counter again. A save that could reach the limit is not made. The message says that the user's own saving would be blocked too, and when there is room again. Pages already saved are returned, with `quota_stop` (and `truncated`). A page is estimated at what the last page of the same call added, times 1.5; the first page at 15,000.
 - **Measures, never assumes.** Every `open_text` reply has `save_quota.added_by_this_call`, read from the counter before and after.
 - **Explains error 430.** If Responsa still refuses with error 430, the error says that the weekly quota is used up, for the user's own Responsa too, and until when.
-- **A view that cannot be paged** (no readable scroll bar, seen on no version so far) falls back to one "הכל" save. Its estimate before saving (60,000) is a guess and can be lower than what Responsa counts for a long text; then Responsa's own error 430, explained as above, is the backstop.
+- **No text is never a success (IT-934).** When Responsa refuses a text save it may still write the file with only its closing line of asterisks and say "הקובץ נשמר", before or instead of error 430. A saved page or text that is empty, or only asterisks and whitespace, is never returned. With the counter blocked, the error is the quota's (pages already saved are returned with `quota_stop`). Otherwise the error says Responsa saved no text, names the quota as the likely cause, and asks for `doctor --no-text`. A real text with a line of asterisks in it is a text.
+- **`more` after a quota stop (IT-934).** A call stopped by the quota never suggests a larger `max_chars`; its `more` points to `quota_stop`.
+- **A view that cannot be paged** (no readable scroll bar, seen on no version so far): IT-934 (finding 7 of Itamar Levi's review) no longer saves "הכל" by itself. `open_text` returns an error and saves nothing. With `save_whole_unit: true`, asked for explicitly, it saves the whole unit at once; its size is unknown before saving, so the estimate (60,000) is a guess, and Responsa's own error 430, explained as above, is the backstop.
+- **The probe must come back (IT-934).** The page height is measured by a page down and back before anything is saved. If the view does not come back to its start, the call fails with nothing saved and the instance is restarted. Before IT-934 this fell back to one "הכל" save, whatever `max_chars` was.
+- **Paging that stops (IT-934).** A page down that does not move the view before its end is not "complete": the text is `truncated`, and `more` says a larger `max_chars` will not help.
+- **Error 430 only from Responsa's own words (IT-934).** A save error counts as error 430 only when a Responsa dialog's own text has 430 and "תקלה". The tool's own messages (e.g. a range "430-449") never turn into a quota error.
+- **An old block entry (IT-934).** A `99MMYY` block entry counts only when its month and year are those of a day in the 7-day window. An old block entry plus a recent save is not read as blocked; the note says the entry is old.
 - **Unknown format.** If the counter's format is not understood on a version, `state` is `unknown`. Nothing is shown as usage, nothing is guessed, and nothing is stopped because of it.
+
+**Credit.** Yosef Michael Yoskovitz, a pilot user on Responsa 34, found the weekly quota and error 430, and reviewed responsa-mcp (2026-11-30). The blocked `Report=` value he measured is used in the offline tests (`test/OfflineTests.cs`, IT-934), with this credit.
 
 ## What it leaves behind, and what it protects
 
@@ -140,6 +151,8 @@ What the tool does:
 - Tested live on Responsa 29.0 (ResponsaCD29C, "29 ragil DISKLESS") on Windows 11. Other versions: see below.
 
 ## Responsa versions
+
+- **The server instructions name the version found (IT-934).** The MCP `initialize` reply says which Responsa is installed on this PC (read from `RESPONSA.exe`, nothing is started), or no version when none is found. It used to say "v29" on every PC.
 
 - **Tested live:** Responsa 29 only. On that version every data file ends in `.029`, so the suffix is taken to be the version number. That is an inference, not checked on another version.
 - **Other versions are expected to work, and are not refused.** `status` and `doctor` show `version_tested: false` and a note. Pilot users reported Responsa 31 and 34; the Save As handling below was changed for what they saw (IT-827).
@@ -209,12 +222,13 @@ The same test (IT-892) shows a window like Responsa 33's "רשימת תוצאו�
   - **None:** the name this version is expected to create (`responsaext1.030` for Responsa 30; `.029` if the version cannot be read) is protected as a file that did not exist before, so a file only the tool's instance creates there is removed.
   - **Several** (for example `.029` and `.030` left by an upgrade): the tool does not guess. It does not start its instance and returns an error naming the files. The user can move the file of a version that is no longer installed out of `DATA\`, with every Responsa closed.
   - **Two servers that found different files** (one started before the file appeared): the second does not start its instance until the first has stopped.
+- **Command ids (IT-934).** The save commands (a text's "שמור → הכל" and "שמור → חלון", the results' "שמור → הכל (המסומנים)") and "סמן טווח" are found by their menu text in the private instance's menu bar, read only, while the window to act on is active. The ids measured on Responsa 29 (32836, 32834, 32837, 33438) are the fallback: when no item matches, or items with different ids match. Measured on 29 with `doctor --no-text`: the text path finds the same ids. Every save error names the command id and how it was found.
 - **To see what the tool uses:** `responsa-mcp.exe doctor` prints `responsa_version`, `version_tested` and `workspace_file` before it starts anything; `status` shows the same.
 
 ## Development
 
 - `src/`: the server.
-  - `Program.cs`: entry point (`serve`, `doctor`, `version`)
+  - `Program.cs`: entry point (`serve`, `doctor [--no-text]`, `version`)
   - `ToolDefs.cs`: tool definitions and input schemas
   - `Books.cs`: the books scope (IT-789): name matching, the database tree reader
   - `Mcp.cs`: JSON-RPC and argument validation
@@ -228,6 +242,7 @@ The same test (IT-892) shows a window like Responsa 33's "רשימת תוצאו�
   - `Native.cs`: Win32
   - `SaveParse.cs`: parsing the saved files; joining the pages of a text (IT-933)
   - `SaveQuota.cs`: Responsa's weekly save counter, read only (IT-933)
+  - `Menus.cs`: command ids found by their menu text, the ids measured on 29 as fallback (IT-934)
 - `build.ps1 -Test`: builds and runs the offline tests (`test/OfflineTests.cs`, synthetic samples in `test/samples`).
 - `build.ps1 -DialogTest`: builds `test/SaveAsHost.cs` (a scratch program with a Save As window, never shipped) and `test/SaveDialogTest.cs`, and drives the Save As code against it on a private desktop. It needs no Responsa, shows nothing on screen and takes about a minute.
 - `test/live-mcp.ps1`: end-to-end test through MCP. It needs Responsa. Run it with PowerShell 7 (`pwsh`): the file is UTF-8 without a BOM. IT-892: right after the `דניאל` scope, a search without `books` must find results in every database, with no limit message and no restart, and the `דניאל` `search_id` must still work. IT-933: it reads today's `Report=` entry (read only) before and after every call. Searches and `get_results` must add nothing, each `open_text` must report what the counter shows, and `שוע אוח רסג` saved page by page must equal one "הכל" save. One run adds about 50,000 to the counter on 29.

@@ -35,6 +35,7 @@ namespace ResponsaMcp
         public long Used;            // the last 7 days, today included
         public long Limit = DefaultLimit;
         public bool BlockEntry;      // a 99MMYY... entry is in the counter
+        public bool BlockInWindow;   // IT-934: a block entry of the month and year of a day in the 7-day window
         public bool Blocked;
         public DateTime? FreesOn;    // blocked: the day the saves now in the window have all left it
         public string Raw;           // the Report= value as read (digits and commas)
@@ -96,6 +97,7 @@ namespace ResponsaMcp
             var parts = value.Split(',').Select(p => p.Trim()).Where(p => p.Length > 0).ToList();
             if (parts.Count == 0) { q.State = "none"; q.Note = "Report= is empty"; return q; }
             long blockAmount = 0;
+            var blockMonths = new List<KeyValuePair<int, int>>();   // IT-934: (month, year) of each block entry
             foreach (var p in parts)
             {
                 var m = Entry.Match(p);
@@ -106,6 +108,7 @@ namespace ResponsaMcp
                 {
                     if (mm < 1 || mm > 12) return Unknown(q, "block entry '" + Short(p) + "' has no valid month");
                     q.BlockEntry = true; blockAmount = Math.Max(blockAmount, amount);
+                    blockMonths.Add(new KeyValuePair<int, int>(mm, 2000 + yy));
                     continue;
                 }
                 DateTime d;
@@ -117,7 +120,10 @@ namespace ResponsaMcp
             if (blockAmount > 0) q.Limit = blockAmount;
             q.Used = q.SumFor(q.Today);
             bool recent = q.Entries.Any(e => InWindow(e.Key, q.Today));
-            if (q.Used >= q.Limit || (q.BlockEntry && recent))
+            // IT-934 (finding 11, Itamar Levi's review): a block entry counts only when its month and year are those of a
+            // day in the 7-day window; an old block entry plus a recent save is not a block
+            q.BlockInWindow = blockMonths.Any(b => BlockMonthInWindow(b.Key, b.Value, q.Today));
+            if (q.Used >= q.Limit || (q.BlockInWindow && recent))
             {
                 q.State = "blocked"; q.Blocked = true;
                 // the saves now in the window have all left it the day after the newest is 7 days old
@@ -128,7 +134,9 @@ namespace ResponsaMcp
             else
             {
                 q.State = q.Used >= NearShare * q.Limit ? "near" : "ok";
-                if (q.BlockEntry) q.Note = "the counter still holds Responsa's block entry (99MMYY...), but no save of the last 7 days; Responsa is expected to save again (if not, it says error 430)";
+                if (q.BlockEntry) q.Note = q.BlockInWindow
+                    ? "the counter still holds Responsa's block entry (99MMYY...), but no save of the last 7 days; Responsa is expected to save again (if not, it says error 430)"
+                    : "the counter holds an old block entry (99MMYY..., of a month before the last 7 days); it is not taken as a block now (if Responsa still refuses, it says error 430)";
             }
             return q;
         }
@@ -140,6 +148,17 @@ namespace ResponsaMcp
             return q;
         }
         static string Short(string s) { return s.Length > 24 ? s.Substring(0, 24) + "..." : s; }
+
+        /// <summary>IT-934: whether a block entry of month/year is of the month of a day in the 7 days ending on `today`.</summary>
+        public static bool BlockMonthInWindow(int month, int year, DateTime today)
+        {
+            for (int k = 0; k < WindowDays; k++)
+            {
+                var d = today.Date.AddDays(-k);
+                if (d.Month == month && d.Year == year) return true;
+            }
+            return false;
+        }
 
         /// <summary>The window Responsa adds up: the 7 days ending on `day` (a date after it, from a changed clock, counts too).</summary>
         public static bool InWindow(DateTime entry, DateTime day) { return entry >= day.AddDays(-(WindowDays - 1)); }
@@ -179,8 +198,12 @@ namespace ResponsaMcp
 
         // ------------------------------------------------------------------ error 430
         static readonly Regex Error430 = new Regex(@"(?<!\d)430(?!\d)");
-        /// <summary>Responsa's own message for a refused text save ("תקלה פנימית מס' 430").</summary>
-        public static bool Is430(string message) { return message != null && Error430.IsMatch(message) && (message.Contains("תקלה") || message.Contains("Responsa")); }
+        /// <summary>
+        /// Responsa's own message for a refused text save ("תקלה פנימית מס' 430"). IT-934 (finding 8): applied only to the
+        /// text of a Responsa dialog (Ui.DialogError), and it needs Responsa's own word "תקלה": a tool message such as
+        /// "Responsa ... the range 430-449" is not it.
+        /// </summary>
+        public static bool Is430(string dialogText) { return dialogText != null && Error430.IsMatch(dialogText) && dialogText.Contains("תקלה"); }
 
         public string Explain430(string original)
         {
@@ -223,6 +246,9 @@ namespace ResponsaMcp
             if (State == "blocked") return CheckSave(0);
             return null;
         }
+
+        /// <summary>IT-934: "686,981 of 800,000".</summary>
+        public string UsedText() { return N(Used) + " of " + N(Limit); }
 
         static string N(long v) { return v.ToString("N0", CultureInfo.InvariantCulture); }
         static string Day(DateTime? d) { return d.HasValue ? d.Value.ToString("yyyy-MM-dd") : "an unknown date"; }

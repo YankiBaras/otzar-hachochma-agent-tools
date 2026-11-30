@@ -24,7 +24,20 @@ namespace ResponsaMcp
         readonly List<ToolDef> tools;
         readonly TextWriter log;
 
+        /// <summary>
+        /// IT-934: the Responsa version for the instructions ("Responsa 34.0.0.0"), asked when `initialize` is answered;
+        /// null or an error: neutral wording. A pilot on Responsa 34 was told "v29" by a hardcoded text.
+        /// </summary>
+        public Func<string> ResponsaVersion;
+
         public McpServer(List<ToolDef> tools, TextWriter log) { this.tools = tools; this.log = log; }
+
+        /// <summary>IT-934: the server instructions, naming the version found on this PC, or none when it is not known.</summary>
+        public static string Instructions(string version)
+        {
+            string which = string.IsNullOrEmpty(version) || version.Trim() == "?" ? "installed on this PC" : "installed on this PC (" + version.Trim() + ")";
+            return "Bar-Ilan Responsa Project (שו\"ת בר אילן) " + which + ", in a private background instance. Use the 'responsa' skill for the query language and reference format. Cite the source line Responsa returns.";
+        }
 
         /// <summary>JSON text. JavaScriptSerializer escapes ' &lt; &gt; &amp; as \u00xx; those need no escaping in JSON,
         /// and Hebrew abbreviations are full of apostrophes, so they are written plainly (fewer tokens).</summary>
@@ -48,11 +61,13 @@ namespace ResponsaMcp
             {
                 case "initialize":
                     string pv = prms != null && prms.ContainsKey("protocolVersion") ? prms["protocolVersion"] as string : null;
+                    string rv = null;
+                    try { if (ResponsaVersion != null) rv = ResponsaVersion(); } catch { }
                     return Result(id, new Dictionary<string, object> {
                         { "protocolVersion", pv ?? "2024-11-05" },
                         { "capabilities", new Dictionary<string, object> { { "tools", new Dictionary<string, object>() } } },
                         { "serverInfo", new Dictionary<string, object> { { "name", Name }, { "version", Version } } },
-                        { "instructions", "Bar-Ilan Responsa Project (שו\"ת בר אילן) v29 on this PC, in a private background instance. Use the 'responsa' skill for the query language and reference format. Cite the source line Responsa returns." } });
+                        { "instructions", Instructions(rv) } });
                 case "ping":
                     return Result(id, new Dictionary<string, object>());
                 case "tools/list":
