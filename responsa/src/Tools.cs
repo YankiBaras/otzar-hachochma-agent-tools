@@ -51,7 +51,11 @@ namespace ResponsaMcp
         readonly List<SearchState> searches = new List<SearchState>();
         int nextSearchId = 1;
         bool restartNeeded;
-        bool scoped;                                              // IT-789: the instance's selection is a books scope
+        // IT-892: the instance's database selection is known to be every database (the tool selected them all). False on
+        // a new instance (it read the user's own saved selection) and after a search with books.
+        bool allSelected;
+        bool toolBooks;                                           // the selection that is not "all" is the tool's own books scope
+        string chooserProblem;                                    // IT-892: selecting every database failed on this server (never tried again)
         readonly BookIndexCache bookIndex = new BookIndexCache(); // IT-789: names of the database tree, read once
 
         sealed class SearchState { public int Id; public string Query; public int Total; public IntPtr Window; }
@@ -92,13 +96,13 @@ namespace ResponsaMcp
         {
             if (restartNeeded) Restart();
             if (restartNeeded) throw new ToolError("the previous private Responsa has not exited yet; try again in a moment");
-            if (!inst.Alive) { searches.Clear(); scoped = false; }
+            if (!inst.Alive) { searches.Clear(); allSelected = false; toolBooks = false; }
             inst.EnsureRunning();
         }
         void Restart()
         {
             searches.Clear();
-            scoped = false;
+            allSelected = false; toolBooks = false;
             restartNeeded = !inst.Stop();
         }
         void CheckHealth()
@@ -191,34 +195,71 @@ namespace ResponsaMcp
         }
 
         /// <summary>
-        /// IT-789: after a search with books, the instance's database selection is those books (in its memory only; never
-        /// saved). Any later search without books would inherit it: measured, even "חיפוש בכל המאגרים" (all_databases:
-        /// true) stays limited ("החיפוש מוגבל לספרים"). So the instance is restarted first: a new instance reads the
-        /// selection saved in Responsa's data folder, i.e. the user's own, and all_databases works again.
+        /// IT-892: a search without books runs on every database, whatever the instance's selection was: the user's own
+        /// (a new instance reads the selection saved in Responsa's data folder: a pilot who chose books in his Responsa got
+        /// agent searches limited to them), or the books of the tool's previous search (IT-789: in the instance's memory;
+        /// "חיפוש בכל המאגרים" does not lift either). So every database is selected first in the instance's chooser
+        /// (Ui.SelectAllDatabases), unless the tool already did so on this instance. Never saved (see there).
         /// </summary>
-        public static bool NeedsFreshScope(bool scoped, IList<string> books)
+        public static bool NeedsAllDatabases(bool allSelected, IList<string> books)
         {
-            return books == null && scoped;
+            return books == null && !allSelected;
+        }
+
+        /// <summary>IT-892: what the result says when the instance's selection had to be widened (null: nothing to say).</summary>
+        public static string ScopeNote(int widened, bool fromToolBooks)
+        {
+            if (widened <= 0 || fromToolBooks) return null;
+            return "Your own Responsa limits searches to the books you chose there. This search ran on all databases in the tool's private Responsa; your own selection was not used and was not changed.";
+        }
+
+        /// <summary>IT-892: what a search without books says when every database could not be selected on this version.</summary>
+        public static string ChooserWarning(string problem)
+        {
+            return "The tool could not select every database in its private Responsa on this version (" + problem + "). "
+                + "If your own Responsa limits searches to some books, this search was limited to them too. Please report this with the output of responsa-mcp.exe doctor.";
+        }
+
+        /// <summary>IT-892: Responsa still said the search was limited to books ("החיפוש מוגבל לספרים").</summary>
+        public static bool SaysLimited(IEnumerable<string> messages)
+        {
+            return messages != null && messages.Any(m => m != null && m.Contains("מוגבל לספרים"));
         }
 
         public object Search(string query, int allDatabases, List<string> books, int limit, int timeoutSec)
         {
             CheckScope(allDatabases, books);
-            string note = null;
-            if (NeedsFreshScope(scoped, books))
-            {
-                Restart();
-                note = "the previous search was limited to books, so the private Responsa instance was restarted to lift that limit; earlier search_ids are gone";
-            }
             return Op(delegate ()
             {
                 int pid = (int)inst.Pid;
                 BookSelection scope = null;
+                string scopeNote = null, restarted = null;
                 if (books != null)
                 {
-                    scope = ui.Run(delegate () { return Ui.SelectBooks((uint)pid, books, bookIndex, delegate { scoped = true; }); }, 240000);
+                    scope = ui.Run(delegate () { return Ui.SelectBooks((uint)pid, books, bookIndex, delegate { allSelected = false; toolBooks = true; }); }, 240000);
                     allDatabases = 0;
                 }
+                else if (NeedsAllDatabases(allSelected, books) && chooserProblem == null)
+                {
+                    try
+                    {
+                        int widened = ui.Run(delegate () { return Ui.SelectAllDatabases((uint)pid); }, 120000);
+                        scopeNote = ScopeNote(widened, toolBooks);
+                        allSelected = true; toolBooks = false;
+                    }
+                    catch (StuckError e)
+                    {
+                        // The chooser was measured on Responsa 29 only. On a version where it differs, searches still run
+                        // (as before IT-892), on a fresh instance, with a warning; the chooser is not tried again by this
+                        // server, so one difference never turns every search into an error.
+                        chooserProblem = e.Message;
+                        restarted = " The private Responsa instance was restarted once for this; earlier search_ids are gone.";
+                        Restart();
+                        Ready();
+                        pid = (int)inst.Pid;
+                    }
+                }
+                string scopeWarning = books == null && chooserProblem != null ? ChooserWarning(chooserProblem) + restarted : null;
                 int all = allDatabases;
                 Func<string, Ui.SearchOutcome> run = q => ui.Run(delegate () { return Ui.Search((uint)pid, q, all, timeoutSec); }, (timeoutSec + 30) * 1000);
                 var outcome = run(query);
@@ -241,7 +282,12 @@ namespace ResponsaMcp
                     r["scope"] = scope.Nodes.Select(b => (object)b.Display).ToList();
                     if (scope.Notes.Count > 0) r["books_note"] = scope.Notes;
                 }
-                if (note != null) r["note"] = note;
+                if (scopeNote != null) r["scope_note"] = scopeNote;
+                // IT-892: every database was selected, and Responsa still said the search was limited: never silent
+                if (scopeWarning != null) r["scope_warning"] = scopeWarning;
+                else if (books == null && SaysLimited(outcome.Messages))
+                    r["scope_warning"] = "Responsa said this search was limited to books although the tool selected every database; the result may be incomplete. Please report this with the output of responsa-mcp.exe doctor.";
+                if (outcome.ByDatabaseWindow) r["by_database_window"] = "confirmed Responsa's results-by-database window (אישור)";
                 r["seconds"] = outcome.Seconds;
                 if (outcome.Messages.Count > 0) r["responsa_messages"] = outcome.Messages;
                 foreach (var m in outcome.Messages)
@@ -322,7 +368,7 @@ namespace ResponsaMcp
                 string text, title;
                 try
                 {
-                    string saved = ui.Run(delegate () { Ui.Activate((uint)pid, t.Window); return Ui.SaveVia((uint)pid, Ids.TextSaveAll, path); }, 150000);
+                    string saved = ui.Run(delegate () { return Ui.SaveText((uint)pid, t.Window, path); }, 150000);
                     text = SaveParse.ParseText(SaveParse.ReadSaved(saved), out title);
                 }
                 finally

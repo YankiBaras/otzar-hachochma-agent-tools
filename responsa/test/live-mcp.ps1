@@ -30,6 +30,10 @@ $calls = @(
   @{ jsonrpc = '2.0'; id = 14; method = 'tools/call'; params = @{ name = 'search'; arguments = @{ query = '#(אדום/עשו)'; books = @('דניאל'); limit = 5 } }; scope = @('תנ"ך / דניאל') },
   @{ jsonrpc = '2.0'; id = 140; method = 'tools/call'; params = @{ name = 'get_results'; arguments = @{ search_id = '@14'; from = 3; count = 1 } }; same = @(14, 3) },
   @{ jsonrpc = '2.0'; id = 141; method = 'tools/call'; params = @{ name = 'open_text'; arguments = @{ reference = 'בבלי ברכות ב א'; max_chars = 500 } } },
+  # IT-892: without books right after the Daniel scope: every database (no restart, no "מוגבל לספרים"), and the
+  # Daniel search_id still works. In Daniel alone this query finds nothing (measured on 29: 0, "מוגבל לספרים").
+  @{ jsonrpc = '2.0'; id = 142; method = 'tools/call'; params = @{ name = 'search'; arguments = @{ query = 'שבת חנוכה'; limit = 2 } }; widened = $true },
+  @{ jsonrpc = '2.0'; id = 143; method = 'tools/call'; params = @{ name = 'get_results'; arguments = @{ search_id = '@14'; from = 3; count = 1 } }; same = @(14, 3) },
   @{ jsonrpc = '2.0'; id = 15; method = 'tools/call'; params = @{ name = 'search'; arguments = @{ query = '#מקוה [1:3] #טהרה'; all_databases = $false; limit = 1 } } },
   @{ jsonrpc = '2.0'; id = 16; method = 'tools/call'; params = @{ name = 'search'; arguments = @{ query = '#(אדום/עשו)'; books = @('רש"י') } } },
   @{ jsonrpc = '2.0'; id = 17; method = 'tools/call'; params = @{ name = 'search'; arguments = @{ query = '#(אדום/עשו)'; books = @('ספר שאינו קיים') } } },
@@ -50,6 +54,7 @@ function Assert($cond, $what) {
 foreach ($c in $calls) {
   $same = $c.same; $c.Remove('same')
   $scope = $c.scope; $c.Remove('scope')   # IT-794: a books search must succeed with exactly this read-back
+  $widened = $c.widened; $c.Remove('widened')   # IT-892: a search without books after a books scope
   $sid = if ($c.params.arguments) { $c.params.arguments.search_id } else { $null }
   if ($sid -is [string] -and $sid.StartsWith('@')) {
     $from = [int]$sid.Substring(1)
@@ -75,6 +80,10 @@ foreach ($c in $calls) {
   if ($r.result.isError) { if ($name -eq 'get_results' -or $same -or $scope) { Assert $false "[$($c.id)] returned an error" }; continue }
   $body = $r.result.content[0].text | ConvertFrom-Json
   $replies[$c.id] = $body
+  if ($widened) {
+    $msgs = @($body.responsa_messages) -join ' '
+    Assert ($body.total -gt 0 -and $msgs -notmatch 'מוגבל' -and -not $body.scope_warning -and -not $body.note -and -not $body.scope_note) "[$($c.id)] all databases after a books scope: total $($body.total), no limit message, no restart note, no scope_note"
+  }
   if ($scope) { Assert ((@($body.scope) -join ' | ') -eq ($scope -join ' | ')) "[$($c.id)] scope is $($scope -join ' | '): $(@($body.scope) -join ' | ')" }
   $ns = @(@($body.results) | Where-Object { $_ } | ForEach-Object { [int]$_.n })
   # IT-868: on Responsa 29, [3:1] is rejected and run once more as [1:3]

@@ -120,6 +120,44 @@ namespace ResponsaMcp
         static bool IsIyun(IntPtr d) { return Win.Text(d).Contains("עיון"); }
         static bool IsBreakdown(IntPtr d) { return Regex.IsMatch(Win.Text(d), @"^\d+ תוצאות") && Win.KidOfClass(d, "SysListView32") != Z; }
 
+        /// <summary>
+        /// IT-892: Responsa 33 (a pilot's screenshots) shows its per-database results as a window titled "רשימת תוצאות לפי
+        /// מאגרים" (a table, a pie chart, and the buttons אישור / הרחבה / צמצום); the results window opens only after
+        /// אישור. Its window class and control ids were never measured, so it is recognized by its title alone, in any
+        /// class, as a top-level window or as an MDI child.
+        /// </summary>
+        public const string ByDatabaseTitle = "תוצאות לפי מאגרים";
+        public static bool IsByDatabaseTitle(string title) { return (title ?? "").Contains(ByDatabaseTitle); }
+        /// <summary>IT-892: a results window's title ("נמצאו 12 תוצאות ..."); open_text never takes such a window as its text.</summary>
+        public static bool IsResultsTitle(string title) { return Regex.IsMatch(title ?? "", @"נמצאו\s+\d+\s+תוצאות"); }
+
+        /// <summary>
+        /// IT-892: what the instance shows, for errors and `doctor`: every visible top-level window (title, class, button
+        /// labels) and every MDI child (title, class). Titles and button labels only, never a window's other text.
+        /// </summary>
+        public static string DescribeWindows(uint pid)
+        {
+            var parts = new List<string>();
+            try
+            {
+                IntPtr main = MainWindow(pid);
+                foreach (var w in Win.VisibleTops(pid))
+                {
+                    if (w == main) { parts.Add("main window '" + Short(Win.Text(w)) + "'"); continue; }
+                    var b = Win.Buttons(w).Select(k => k.Value).Where(t => t.Length > 0).ToArray();
+                    parts.Add("'" + Short(Win.Text(w)) + "' [" + Win.Class(w) + "]" + (b.Length > 0 ? " buttons: " + string.Join(" / ", b) : " no buttons"));
+                }
+                foreach (var c in MdiChildren(pid))
+                    parts.Add("MDI '" + Short(Win.Text(c)) + "' [" + Win.Class(c) + "]" + (Native.IsWindowVisible(c) ? "" : " hidden"));
+            }
+            catch (Exception e) { parts.Add("(could not list the windows: " + e.Message + ")"); }
+            LastWindows = parts.Count > 0 ? string.Join("; ", parts.ToArray()) : "no visible window";
+            return LastWindows;
+        }
+        /// <summary>IT-892: the last DescribeWindows, for `doctor` (the instance may be restarted before it prints).</summary>
+        public static string LastWindows;
+        static string Short(string s) { s = (s ?? "").Replace("\r", " ").Replace("\n", " ").Trim(); return s.Length > 80 ? s.Substring(0, 80) + "..." : s; }
+
         /// <summary>MFC error boxes (title "RESPONSA", e.g. "Encountered an improper argument.") mean the instance is no longer reliable.</summary>
         static string FatalText(IntPtr d)
         {
@@ -153,6 +191,7 @@ namespace ResponsaMcp
             public List<KeyValuePair<string, int>> Breakdown = new List<KeyValuePair<string, int>>();
             public List<string> Messages = new List<string>();
             public double Seconds;
+            public bool ByDatabaseWindow;   // IT-892: Responsa 33's results-by-database window was confirmed
         }
 
         public static SearchOutcome Search(uint pid, string query, int allDatabases, int timeoutSec)
@@ -169,11 +208,17 @@ namespace ResponsaMcp
             var sw = Stopwatch.StartNew();
             Win.Click(run);
             double messageAt = -1;
+            IntPtr main = MainWindow(pid);
             while (sw.Elapsed.TotalSeconds < timeoutSec)
             {
                 Thread.Sleep(250);
-                foreach (var d in Win.Dialogs(pid))
+                foreach (var d in Win.VisibleTops(pid))
                 {
+                    if (d == main) continue;
+                    bool dialog = Win.Class(d) == "#32770";
+                    // IT-892: Responsa 33's "רשימת תוצאות לפי מאגרים", in whatever class it comes
+                    if (IsByDatabaseTitle(Win.Text(d))) { ConfirmByDatabase(pid, d, res); continue; }
+                    if (!dialog) continue;   // tooltips, menus and the like: not a message
                     if (IsSearchDialog(d) || IsIyun(d)) continue;
                     if (IsBreakdown(d)) { ReadBreakdown(d, res); Win.Press(d, 1); continue; }
                     string title = Win.Text(d), msg = Win.DialogMessage(d);
@@ -182,35 +227,97 @@ namespace ResponsaMcp
                     if (messageAt < 0) messageAt = sw.Elapsed.TotalSeconds;
                 }
                 var nw = MdiChildren(pid).Where(h => !before.Contains(h.ToInt64())).ToList();
-                if (nw.Count > 0)
+                // IT-892: the same window as an MDI child (not measured; the pilot's search waited on it for 180 s)
+                foreach (var c in nw.Where(c => IsByDatabaseTitle(Win.Text(c))).ToList()) { ConfirmByDatabase(pid, c, res); nw.Remove(c); }
+                IntPtr results = nw.FirstOrDefault(c => IsResultsTitle(Win.Text(c)));
+                if (results != Z)
                 {
-                    string t = Win.Text(nw[0]);
+                    string t = Win.Text(results);
                     var m = Regex.Match(t, @"נמצאו\s+(\d+)\s+תוצאות");
-                    if (m.Success)
+                    res.Window = results; res.Title = t; res.Total = int.Parse(m.Groups[1].Value);
+                    // the per-database breakdown sometimes appears just after the title
+                    var late = Stopwatch.StartNew();
+                    while (late.ElapsedMilliseconds < 1200)
                     {
-                        res.Window = nw[0]; res.Title = t; res.Total = int.Parse(m.Groups[1].Value);
-                        // the per-database breakdown sometimes appears just after the title
-                        IntPtr late = WaitDialog(pid, IsBreakdown, 1200);
-                        if (late != Z) { ReadBreakdown(late, res); Win.Press(late, 1); }
-                        break;
+                        IntPtr b = Win.VisibleTops(pid).FirstOrDefault(d => d != main && (IsByDatabaseTitle(Win.Text(d)) || (Win.Class(d) == "#32770" && IsBreakdown(d))));
+                        if (b != Z)
+                        {
+                            if (IsByDatabaseTitle(Win.Text(b))) ConfirmByDatabase(pid, b, res);
+                            else { ReadBreakdown(b, res); Win.Press(b, 1); }
+                            break;
+                        }
+                        Thread.Sleep(150);
                     }
+                    break;
                 }
                 // a message (error, too many results, nothing found) and no results window: the search is over
                 if (messageAt >= 0 && sw.Elapsed.TotalSeconds - messageAt > 2.5 && nw.Count == 0) break;
             }
             res.Seconds = Math.Round(sw.Elapsed.TotalSeconds, 1);
-            if (res.Window == Z && res.Messages.Count == 0) throw new StuckError("the search did not finish within " + timeoutSec + " s");
+            // IT-892: what the instance shows, so the next unknown window is diagnosed from one error (or `doctor`)
+            if (res.Window == Z && res.Messages.Count == 0)
+                throw new StuckError("the search did not finish within " + timeoutSec + " s (" + Version + "). Windows of the private instance: " + DescribeWindows(pid));
             return res;
+        }
+
+        /// <summary>
+        /// IT-892: Responsa 33's "רשימת תוצאות לפי מאגרים". Its table is read if it is a list view; then its "אישור" is
+        /// pressed, found by its label (no control id of it was ever measured), and the window must close. A window
+        /// with no single "אישור"/"OK" button, or one that stays open, stops the search with a StuckError that lists
+        /// the instance's windows: another button (הרחבה, צמצום) is never guessed.
+        /// </summary>
+        internal static void ConfirmByDatabase(uint pid, IntPtr w, SearchOutcome res)
+        {
+            try { if (Win.KidOfClass(w, "SysListView32") != Z) ReadBreakdown(w, res); } catch { }   // a table we cannot read is left out
+            var ok = Win.Buttons(w).Where(b => IsOkLabel(b.Value)).ToList();
+            if (ok.Count != 1)
+                throw new StuckError(Version + " showed '" + Win.Text(w) + "' and the tool found " + (ok.Count == 0 ? "no" : ok.Count + "") + " 'אישור' button in it. Windows of the private instance: " + DescribeWindows(pid));
+            res.ByDatabaseWindow = true;
+            IntPtr button = ok[0].Key;
+            Win.PressButton(button);
+            if (Closes(w, 5000)) return;
+            Win.Click(button);   // the same button, by BM_CLICK
+            if (Closes(w, 5000)) return;
+            throw new StuckError(Version + ": '" + Win.Text(w) + "' did not close after 'אישור'. Windows of the private instance: " + DescribeWindows(pid));
+        }
+        public static bool IsOkLabel(string label) { string t = (label ?? "").Replace("&", "").Trim(); return t == "אישור" || t == "OK"; }
+        static bool Closes(IntPtr w, int ms)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < ms) { if (!Native.IsWindow(w) || !Native.IsWindowVisible(w)) return true; Thread.Sleep(150); }
+            return !Native.IsWindow(w) || !Native.IsWindowVisible(w);
         }
 
         static void ReadBreakdown(IntPtr d, SearchOutcome res)
         {
             res.Breakdown.Clear();
-            foreach (var row in Win.ListView(Win.KidOfClass(d, "SysListView32"), 2))
+            res.Breakdown.AddRange(ParseBreakdown(Win.ListView(Win.KidOfClass(d, "SysListView32"), 3)));
+        }
+
+        /// <summary>
+        /// The rows of a per-database table: count and database name. Responsa 29 puts the count first and the name
+        /// second; IT-892: Responsa 33's column order is not known, so in each row the first whole number is the count
+        /// and the first other text the name. Rows with 0, without a number or name, and a total row are left out.
+        /// </summary>
+        public static List<KeyValuePair<string, int>> ParseBreakdown(IEnumerable<string[]> rows)
+        {
+            var r = new List<KeyValuePair<string, int>>();
+            foreach (var row in rows)
             {
-                int n; if (!int.TryParse(row[0], out n) || n == 0) continue;
-                res.Breakdown.Add(new KeyValuePair<string, int>(FixBidi(row[1]), n));
+                int n = -1; string name = null;
+                foreach (var cell in row)
+                {
+                    string c = (cell ?? "").Trim();
+                    if (c.Length == 0) continue;
+                    int v;
+                    if (n < 0 && int.TryParse(c.Replace(",", ""), out v)) { n = v; continue; }
+                    if (name == null && !Regex.IsMatch(c, @"^[\d.,%\s]+$")) name = c;
+                }
+                if (n <= 0 || name == null) continue;
+                if (Regex.IsMatch(name, "^סה[\"״']?כ")) continue;
+                r.Add(new KeyValuePair<string, int>(FixBidi(name), n));
             }
+            return r;
         }
 
         /// <summary>Responsa stores some names visually: "(תלמוד ירושלמי (וילנא" → "תלמוד ירושלמי (וילנא)".</summary>
@@ -244,6 +351,111 @@ namespace ResponsaMcp
         }
 
         /// <summary>
+        /// Opens the database chooser on its "עץ מקורות" page (sheet: the chooser window). Late message boxes of an
+        /// earlier call are answered first (see SelectBooks).
+        /// </summary>
+        static IntPtr OpenChooser(uint pid, out IntPtr sheet)
+        {
+            // Measured: a message box of an earlier call can appear late ("לא נמצאה כל תוצאה!" after a failed open_text,
+            // "הקובץ נשמר" after a save). Before anything is changed, such boxes are answered by their own button, as
+            // Search does; an internal error or a box without a known button still throws (Dismiss).
+            foreach (var d in Win.Dialogs(pid))
+                if (!IsSearchDialog(d) && !IsIyun(d) && !IsChooser(d) && Win.Text(d).Length > 0) Dismiss(d);
+            IntPtr adv = OpenAdvanced(pid);
+            sheet = Win.Dialogs(pid).FirstOrDefault(IsChooser);
+            if (sheet == Z) { Need(adv, Ids.Databases, "advanced search window"); Win.Press(adv, Ids.Databases); sheet = WaitDialog(pid, IsChooser, 10000); }
+            if (sheet == Z) throw new StuckError("the Responsa database chooser did not open");
+            IntPtr page = TreePage(sheet);
+            if (page == Z) { Win.Send(sheet, Native.PSM_SETCURSEL, 0, 0); Thread.Sleep(600); page = TreePage(sheet); }
+            if (page == Z) throw new StuckError("the 'עץ מקורות' page of the database chooser did not open");
+            foreach (int id in new[] { Ids.DbTree, Ids.DbSelectedView, Ids.DbReset, Ids.DbTitle, Ids.DbOk }) Need(page, id, "database chooser");
+            return page;
+        }
+
+        /// <summary>Presses the chooser's OK and waits for it to close, with no message shown.</summary>
+        static void ApplyChooser(uint pid, IntPtr sheet, IntPtr page)
+        {
+            Win.Press(page, Ids.DbOk);
+            var sw = Stopwatch.StartNew();
+            while (Native.IsWindow(sheet) && Native.IsWindowVisible(sheet) && sw.ElapsedMilliseconds < 8000) { Thread.Sleep(150); CheckNoMessage(pid); }
+            if (Native.IsWindow(sheet) && Native.IsWindowVisible(sheet)) throw new StuckError("the database chooser did not close");
+            Thread.Sleep(200);
+            CheckNoMessage(pid);
+        }
+
+        /// <summary>Closes the chooser without applying it (Cancel), if it is still open.</summary>
+        static void CancelChooser(IntPtr sheet, IntPtr page)
+        {
+            if (!(Native.IsWindow(sheet) && Native.IsWindowVisible(sheet) && Native.IsWindow(page))) return;
+            Win.Press(page, Ids.DbCancel);
+            var sw = Stopwatch.StartNew();
+            while (Native.IsWindow(sheet) && Native.IsWindowVisible(sheet) && sw.ElapsedMilliseconds < 5000) Thread.Sleep(150);
+        }
+
+        /// <summary>
+        /// IT-892: makes the instance's database selection "everything": every top-level node of the database tree
+        /// selected, then OK. A new instance reads the selection saved in Responsa's data folder, which is the user's
+        /// own (books chosen in their Responsa), and "חיפוש בכל המאגרים" does not lift it (measured, IT-789). The chooser's
+        /// OK changes the instance's memory only: Responsa saves the selection on a normal exit, and the tool's instance
+        /// never exits normally (TerminateProcess). Measured on Responsa 29 by hashing the data folder: the selection file
+        /// (DATA\responsahgb.029) keeps its bytes and time, and Responsa.ini's [Hagbala] part does not change. Returns how
+        /// many top-level nodes were not fully selected (0: nothing was changed, and the chooser was
+        /// cancelled). A node that cannot be selected, or a message, is a StuckError (the instance is restarted).
+        /// </summary>
+        public static int SelectAllDatabases(uint pid)
+        {
+            IntPtr sheet;
+            IntPtr page = OpenChooser(pid, out sheet);
+            bool done = false;
+            try
+            {
+                if (SelectedView(page)) { Win.Press(page, Ids.DbSelectedView); WaitView(page, false); }
+                int changed = 0;
+                using (var tree = new RemoteTree(Win.Kid(page, Ids.DbTree)))
+                {
+                    WaitTree(tree, t => t.Count > 0, "show its tree");
+                    var tops = tree.Children(IntPtr.Zero);
+                    changed = tops.Count(i => tree.Image(i) != RemoteTree.Selected);
+                    if (changed == 0) return 0;   // already everything: Cancel (finally)
+                    // The chooser's own "בחר הכל", found by its label (one press; clicking 20 nodes took 8 s on 29).
+                    // Without that button, or if it did not select everything, every top-level node is clicked.
+                    var all = Win.Buttons(page).Where(k => k.Value == "בחר הכל").ToList();
+                    if (all.Count == 1)
+                    {
+                        Win.PressButton(all[0].Key);
+                        var sw = Stopwatch.StartNew();
+                        while (sw.ElapsedMilliseconds < 3000 && !tree.Children(IntPtr.Zero).All(i => tree.Image(i) == RemoteTree.Selected)) Thread.Sleep(100);
+                        CheckNoMessage(pid);
+                    }
+                    foreach (var item in tree.Children(IntPtr.Zero))
+                    {
+                        if (tree.Image(item) == RemoteTree.Selected) continue;
+                        SelectItem(tree, item);
+                        CheckNoMessage(pid);
+                    }
+                    WaitTree(tree, t => t.Children(IntPtr.Zero).All(i => t.Image(i) == RemoteTree.Selected), "select every database");
+                }
+                ApplyChooser(pid, sheet, page);
+                done = true;
+                return changed;
+            }
+            finally { if (!done) CancelChooser(sheet, page); }
+        }
+
+        /// <summary>IT-892: clicks one tree item until it shows as selected (as Toggle, without a book path).</summary>
+        static void SelectItem(RemoteTree t, IntPtr item)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                if (t.Image(item) == RemoteTree.Selected) return;
+                t.Click(item);
+                var sw = Stopwatch.StartNew();
+                while (t.Image(item) != RemoteTree.Selected && sw.ElapsedMilliseconds < 1500) Thread.Sleep(100);
+            }
+            if (t.Image(item) != RemoteTree.Selected) throw new StuckError("could not select '" + t.Text(item) + "' in Responsa's database chooser");
+        }
+
+        /// <summary>
         /// IT-789: selects exactly the named books in the instance's database chooser and confirms it. `changing` is called
         /// just before the instance's selection is first changed (a name error leaves it untouched). Returns the selected
         /// nodes as Responsa's "selected" view shows them, and notes on names taken from several places. Throws ToolError
@@ -252,19 +464,8 @@ namespace ResponsaMcp
         /// </summary>
         public static BookSelection SelectBooks(uint pid, IList<string> entries, BookIndexCache cache, Action changing)
         {
-            // Measured: a message box of an earlier call can appear late ("לא נמצאה כל תוצאה!" after a failed open_text,
-            // "הקובץ נשמר" after a save). Before anything is changed, such boxes are answered by their own button, as
-            // Search does; an internal error or a box without a known button still throws (Dismiss).
-            foreach (var d in Win.Dialogs(pid))
-                if (!IsSearchDialog(d) && !IsIyun(d) && !IsChooser(d) && Win.Text(d).Length > 0) Dismiss(d);
-            IntPtr adv = OpenAdvanced(pid);
-            IntPtr sheet = Win.Dialogs(pid).FirstOrDefault(IsChooser);
-            if (sheet == Z) { Need(adv, Ids.Databases, "advanced search window"); Win.Press(adv, Ids.Databases); sheet = WaitDialog(pid, IsChooser, 10000); }
-            if (sheet == Z) throw new StuckError("the Responsa database chooser did not open");
-            IntPtr page = TreePage(sheet);
-            if (page == Z) { Win.Send(sheet, Native.PSM_SETCURSEL, 0, 0); Thread.Sleep(600); page = TreePage(sheet); }
-            if (page == Z) throw new StuckError("the 'עץ מקורות' page of the database chooser did not open");
-            foreach (int id in new[] { Ids.DbTree, Ids.DbSelectedView, Ids.DbReset, Ids.DbTitle, Ids.DbOk }) Need(page, id, "database chooser");
+            IntPtr sheet;
+            IntPtr page = OpenChooser(pid, out sheet);
             bool done = false;
             try
             {
@@ -291,12 +492,7 @@ namespace ResponsaMcp
                 string diff = BookMatch.Compare(asked, shown);
                 if (diff != null) throw new StuckError("Responsa did not select the books as asked (" + diff + ")");
 
-                Win.Press(page, Ids.DbOk);
-                var sw = Stopwatch.StartNew();
-                while (Native.IsWindow(sheet) && Native.IsWindowVisible(sheet) && sw.ElapsedMilliseconds < 8000) { Thread.Sleep(150); CheckNoMessage(pid); }
-                if (Native.IsWindow(sheet) && Native.IsWindowVisible(sheet)) throw new StuckError("the database chooser did not close");
-                Thread.Sleep(200);
-                CheckNoMessage(pid);
+                ApplyChooser(pid, sheet, page);
                 done = true;
                 return new BookSelection { Nodes = shown, Notes = notes };
             }
@@ -304,12 +500,7 @@ namespace ResponsaMcp
             finally
             {
                 // A name error (or anything before OK): close the chooser without applying it.
-                if (!done && Native.IsWindow(sheet) && Native.IsWindowVisible(sheet) && Native.IsWindow(page))
-                {
-                    Win.Press(page, Ids.DbCancel);
-                    var sw = Stopwatch.StartNew();
-                    while (Native.IsWindow(sheet) && Native.IsWindowVisible(sheet) && sw.ElapsedMilliseconds < 5000) Thread.Sleep(150);
-                }
+                if (!done) CancelChooser(sheet, page);
             }
         }
 
@@ -430,6 +621,18 @@ namespace ResponsaMcp
                 if (fatal != null) throw new FatalDialogError(fatal);
                 throw new StuckError("Responsa showed '" + Win.Text(d) + "': " + Win.DialogMessage(d) + " while marking results");
             }
+        }
+
+        /// <summary>
+        /// IT-892: saves the whole text of an open_text window. As SaveResultRange does, the save is sent only while that
+        /// window is the active one, so the Save command never goes to another window (e.g. one an earlier search left).
+        /// </summary>
+        public static string SaveText(uint pid, IntPtr window, string path)
+        {
+            Activate(pid, window);
+            if (Win.Send(MdiClient(pid), Native.WM_MDIGETACTIVE, 0, 0) != window)
+                throw new StuckError("the Responsa text window could not be made active. Windows of the private instance: " + DescribeWindows(pid));
+            return SaveVia(pid, Ids.TextSaveAll, path);
         }
 
         /// <summary>True when no process has the file open (it can be opened with no sharing).</summary>
@@ -661,7 +864,8 @@ namespace ResponsaMcp
             }
             if (sv == Z && seen != Z && Native.IsWindow(seen))
                 throw new StuckError("the Save As window of " + Version + " was not recognized (" + SaveDialog.Describe(seen) + ")");
-            if (sv == Z) throw new StuckError("the Save As window did not open (" + Version + ")");
+            // IT-892: what the instance showed instead (a Responsa 33 pilot got this after a search with 0 results)
+            if (sv == Z) throw new StuckError("the Save As window did not open (" + Version + "). Windows of the private instance: " + DescribeWindows(pid));
 
             Fill(sv, parts, path, typed, true);
             string cur = path;
@@ -846,7 +1050,9 @@ namespace ResponsaMcp
             while (sw.Elapsed.TotalSeconds < timeoutSec)
             {
                 Thread.Sleep(250);
-                var nw = MdiChildren(pid).Where(h => !before.Contains(h.ToInt64())).ToList();
+                // IT-892: a results or results-by-database window that an earlier search opened late is never the text
+                var nw = MdiChildren(pid).Where(h => !before.Contains(h.ToInt64()))
+                    .Where(h => { string t = Win.Text(h); return !IsResultsTitle(t) && !IsByDatabaseTitle(t); }).ToList();
                 if (nw.Count > 0)
                 {
                     // IT-868: a Responsa 34 pilot got an empty title after a choice from the list (on 29 it was filled at

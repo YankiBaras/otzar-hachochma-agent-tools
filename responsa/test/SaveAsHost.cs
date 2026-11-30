@@ -12,6 +12,7 @@
 //               Responsa 29). "ביטול" shows the Save As window again, "שכתב" overwrites, "הוסף" appends.
 //   -exists2    as -exists, for every chosen file: the second prompt is for the tool's fresh name
 //   -existsodd  as -exists2, but the second prompt is titled with a path that is not the tool's
+//   bydb[-nook|-stays]  IT-892: Responsa 33's "רשימת תוצאות לפי מאגרים" window (see ByDatabase); no Save As window
 // Args: <mode> <folder> <log file>. The folder is the initial folder and the only place it writes besides the
 // chosen path; the driver only ever gives paths inside its own scratch folder.
 using System;
@@ -78,6 +79,60 @@ static class SaveAsHost
         return pressed;
     }
 
+    // IT-892: Responsa 33's "רשימת תוצאות לפי מאגרים" as a pilot's screenshots show it
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct LVITEM { public int mask, iItem, iSubItem, state, stateMask; public string pszText; public int cchTextMax, iImage; public IntPtr lParam; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct LVCOLUMN { public int mask, fmt, cx; public string pszText; public int cchTextMax, iSubItem; }
+    [StructLayout(LayoutKind.Sequential)] struct ICC { public int dwSize, dwICC; }
+    [DllImport("comctl32.dll")] static extern bool InitCommonControlsEx(ref ICC c);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, ref LVITEM l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, ref LVCOLUMN l);
+    [DllImport("user32.dll")] static extern void PostQuitMessage(int code);
+
+    /// <summary>
+    /// IT-892: a top-level window that is not a dialog (class "Static"; Responsa 33's class was never measured), titled
+    /// "רשימת תוצאות לפי מאגרים", with a list (name, count, percent: the order is not known either) and the buttons אישור /
+    /// הרחבה / צמצום. Every button press is logged as PRESSED|id|label. "bydb": אישור closes it. "bydb-nook": no אישור.
+    /// "bydb-stays": אישור is logged but the window stays open.
+    /// </summary>
+    static int ByDatabase(string mode, string log)
+    {
+        const int WS_POPUP = unchecked((int)0x80000000), WS_VISIBLE = 0x10000000, WS_CAPTION = 0xC00000, WS_CHILD = 0x40000000;
+        var icc = new ICC { dwSize = 8, dwICC = 0x1 /* ICC_LISTVIEW_CLASSES */ }; InitCommonControlsEx(ref icc);
+        IntPtr w = CreateWindowEx(0, "Static", "רשימת תוצאות לפי מאגרים", WS_POPUP | WS_VISIBLE | WS_CAPTION, 100, 100, 500, 400, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        var labels = new System.Collections.Generic.Dictionary<int, string>();
+        Action<string, int, int> button = (text, id, x) => { CreateWindowEx(0, "Button", text, WS_CHILD | WS_VISIBLE, x, 330, 90, 26, w, (IntPtr)id, IntPtr.Zero, IntPtr.Zero); labels[id] = text; };
+        if (mode != "bydb-nook") button("&אישור", 1, 10);
+        button("הרחבה", 1201, 110); button("צמצום", 1202, 210);
+        IntPtr lv = CreateWindowEx(0, "SysListView32", "", WS_CHILD | WS_VISIBLE | 0x1 /* LVS_REPORT */, 10, 10, 460, 300, w, (IntPtr)1300, IntPtr.Zero, IntPtr.Zero);
+        string[] cols = { "מאגר", "תוצאות", "%" };
+        for (int c = 0; c < cols.Length; c++) { var col = new LVCOLUMN { mask = 0x2 | 0x4 | 0x8, cx = 120, pszText = cols[c], iSubItem = c }; SendMessage(lv, 0x1061 /* LVM_INSERTCOLUMNW */, (IntPtr)c, ref col); }
+        string[][] rows = { new[] { "תנ\"ך", "1,234", "12.5%" }, new[] { "גאונים", "56", "0.6%" }, new[] { "סה\"כ", "1,290", "100%" } };
+        for (int r = 0; r < rows.Length; r++)
+        {
+            var it = new LVITEM { mask = 0x1, iItem = r, pszText = rows[r][0] }; SendMessage(lv, 0x104D /* LVM_INSERTITEMW */, IntPtr.Zero, ref it);
+            for (int c = 1; c < 3; c++) { var s = new LVITEM { iSubItem = c, pszText = rows[r][c] }; SendMessage(lv, 0x1074 /* LVM_SETITEMTEXTW */, (IntPtr)r, ref s); }
+        }
+        IntPtr prev = IntPtr.Zero;
+        WndProc proc = (h, m, wp, lp) =>
+        {
+            if (m == 0x111 /* WM_COMMAND */)
+            {
+                int id = (int)wp & 0xFFFF; string label; labels.TryGetValue(id, out label);
+                File.AppendAllText(log, "PRESSED|" + id + "|" + label + "\r\n");
+                if (id == 1 && mode == "bydb") { DestroyWindow(h); PostQuitMessage(0); }
+                return IntPtr.Zero;
+            }
+            return CallWindowProc(prev, h, m, wp, lp);
+        };
+        prev = SetWindowLong(w, -4 /* GWL_WNDPROC */, proc);
+        MSG msg;
+        while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) { TranslateMessage(ref msg); DispatchMessage(ref msg); }
+        GC.KeepAlive(proc);
+        return 0;
+    }
+
     static string Class(IntPtr h) { var sb = new StringBuilder(256); GetClassName(h, sb, 256); return sb.ToString(); }
     static string Text(IntPtr h) { var sb = new StringBuilder(2048); SendMessage(h, 0x0D, (IntPtr)2048, sb); return sb.ToString(); }
 
@@ -105,6 +160,7 @@ static class SaveAsHost
     static int Main(string[] a)
     {
         string mode = a[0], dir = a[1], log = a[2];
+        if (mode.StartsWith("bydb")) return ByDatabase(mode, log);   // IT-892
         bool classic = mode.StartsWith("classic");
         var buf = Marshal.AllocHGlobal(2 * 2048);
         var init = Encoding.Unicode.GetBytes("respsrch\0"); Marshal.Copy(init, 0, buf, init.Length);

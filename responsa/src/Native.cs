@@ -136,6 +136,30 @@ namespace ResponsaMcp
             foreach (var h in Tops(pid)) if (Native.IsWindowVisible(h) && Class(h) == "#32770") r.Add(h);
             return r;
         }
+        /// <summary>IT-892: every visible top-level window of pid, of any class (Dialogs lists only #32770).</summary>
+        public static List<IntPtr> VisibleTops(uint pid)
+        {
+            var r = new List<IntPtr>();
+            foreach (var h in Tops(pid)) if (Native.IsWindowVisible(h)) r.Add(h);
+            return r;
+        }
+        /// <summary>IT-892: the buttons of a window (any depth), with their labels as shown ("&amp;" removed, trimmed).</summary>
+        public static List<KeyValuePair<IntPtr, string>> Buttons(IntPtr w)
+        {
+            var r = new List<KeyValuePair<IntPtr, string>>();
+            foreach (var k in Kids(w))
+                if (Class(k) == "Button" && Native.IsWindowVisible(k)) r.Add(new KeyValuePair<IntPtr, string>(k, Text(k).Replace("&", "").Trim()));
+            return r;
+        }
+        /// <summary>
+        /// IT-892: presses one button by its handle, as Press does by id: WM_COMMAND (BN_CLICKED, its id, its handle) to the
+        /// button's own parent. For a window whose ids were never measured (Responsa 33's results-by-database window).
+        /// </summary>
+        public static void PressButton(IntPtr button)
+        {
+            int id = Native.GetDlgCtrlID(button);
+            Native.PostMessage(Native.GetParent(button), Native.WM_COMMAND, (IntPtr)(id & 0xFFFF), button);
+        }
         /// <summary>All visible static/edit texts of a dialog, joined (buttons excluded).</summary>
         public static string DialogMessage(IntPtr d)
         {

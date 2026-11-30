@@ -36,6 +36,7 @@ namespace ResponsaMcp
             DistanceTests();   // IT-868
             SourceTests();     // IT-868
             SaveRaceTests();   // IT-871
+            WindowTests();     // IT-892
             Check(Ui.FixBidi("(תלמוד ירושלמי (וילנא") == "תלמוד ירושלמי (וילנא)", "FixBidi visual parenthesis");
             Check(Ui.FixBidi("תלמוד בבלי") == "תלמוד בבלי", "FixBidi plain");
             Check(McpServer.Serialize(new Dictionary<string, object> { { "t", "גמ' <a> & b" } }) == "{\"t\":\"גמ' <a> & b\"}", "Serialize keeps ' < > & plain");
@@ -48,6 +49,27 @@ namespace ResponsaMcp
         {
             return new Ui.SaveState { Here = here, Open = open, OurBox = ourBox, OtherBox = otherBox, FileClosed = closed, Idle = idle, SinceClosed = sinceClosed, SinceBox = sinceBox, Unchanged = unchanged };
         }
+        /// <summary>IT-892: recognizing Responsa 33's results-by-database window, its OK button, and its table.</summary>
+        static void WindowTests()
+        {
+            Check(Ui.IsByDatabaseTitle("רשימת תוצאות לפי מאגרים"), "by-database: Responsa 33's title (pilot's screenshot)");
+            Check(Ui.IsByDatabaseTitle("  רשימת תוצאות לפי מאגרים - 193 "), "by-database: the title with more around it");
+            Check(!Ui.IsByDatabaseTitle("193 תוצאות") && !Ui.IsByDatabaseTitle("נמצאו 193 תוצאות    1-8") && !Ui.IsByDatabaseTitle("") && !Ui.IsByDatabaseTitle(null),
+                "by-database: Responsa 29's '193 תוצאות' dialog, a results window and no title are not it");
+            Check(Ui.IsResultsTitle("נמצאו 51 תוצאות    1-8") && Ui.IsResultsTitle("נמצאו  3 תוצאות"), "results title: as measured on 29");
+            Check(!Ui.IsResultsTitle("תלמוד בבלי מסכת ברכות (פרק א - מאימתי) דף ב עמוד א") && !Ui.IsResultsTitle("") && !Ui.IsResultsTitle(null),
+                "results title: a text window's title is not one (open_text takes it)");
+            Check(Ui.IsOkLabel("אישור") && Ui.IsOkLabel("&אישור ") && Ui.IsOkLabel("OK"), "OK button by its label");
+            Check(!Ui.IsOkLabel("הרחבה") && !Ui.IsOkLabel("צמצום") && !Ui.IsOkLabel("ביטול") && !Ui.IsOkLabel(""), "הרחבה / צמצום / ביטול are never taken for OK");
+
+            // Responsa 29: count first, name second (as before)
+            var v29 = Ui.ParseBreakdown(new List<string[]> { new[] { "120", "(תלמוד ירושלמי (וילנא", "" }, new[] { "0", "תנ\"ך", "" }, new[] { "73", "שו\"ת", "" } });
+            Check(v29.Count == 2 && v29[0].Key == "תלמוד ירושלמי (וילנא)" && v29[0].Value == 120 && v29[1].Value == 73, "breakdown: 29's order, 0 rows left out, bidi fixed");
+            // Responsa 33 (order unknown): name first, then count and a percentage; a total row
+            var v33 = Ui.ParseBreakdown(new List<string[]> { new[] { "תנ\"ך", "1,234", "12.5%" }, new[] { "סה\"כ", "9,870", "100%" }, new[] { "גאונים", "", "" }, new[] { "", "", "" } });
+            Check(v33.Count == 1 && v33[0].Key == "תנ\"ך" && v33[0].Value == 1234, "breakdown: name first, thousands separator, percentage ignored, total and empty rows left out");
+        }
+
         static void SaveRaceTests()
         {
             // Measured on Responsa 29: results 101-102 took over 6 s before the file appeared (0 B, open, Responsa busy).
@@ -703,8 +725,18 @@ o\such\RESPONSA.exe");
             Tools.CheckScope(0, new List<string> { "דניאל" }); Tools.CheckScope(-1, new List<string> { "דניאל" }); Tools.CheckScope(1, null);
             Check(true, "scope: books with all_databases false or omitted, and no books, are fine");
             Throws(() => Tools.CheckScope(-1, new List<string>()), "at least one", "scope: empty books");
-            Check(Tools.NeedsFreshScope(true, null) && !Tools.NeedsFreshScope(false, null) && !Tools.NeedsFreshScope(true, new List<string> { "x" }),
-                "scope: a search without books after a scoped one restarts the instance");
+            // IT-892: a search without books selects every database unless the tool already did on this instance
+            Check(Tools.NeedsAllDatabases(false, null), "scope: without books on a new instance (the user's own selection): select every database");
+            Check(!Tools.NeedsAllDatabases(true, null), "scope: without books, every database already selected by the tool: nothing to do");
+            Check(!Tools.NeedsAllDatabases(false, new List<string> { "x" }) && !Tools.NeedsAllDatabases(true, new List<string> { "x" }), "scope: with books: the books, never every database");
+            Check(Tools.ScopeNote(0, false) == null && Tools.ScopeNote(0, true) == null, "scope note: nothing widened, nothing said");
+            Check(Tools.ScopeNote(3, true) == null, "scope note: the tool's own books scope lifted: no note about the user's selection");
+            string sn = Tools.ScopeNote(20, false);
+            Check(sn != null && sn.Contains("all databases") && sn.Contains("not changed"), "scope note: the user's own limit lifted: says all databases, and that theirs was not changed");
+            Check(Tools.SaysLimited(new List<string> { "מידע: לא נמצאה כל תוצאה!\nשים לב: החיפוש מוגבל לספרים.\nהאם ברצונך לחפש בכל המאגרים?" }), "scope: Responsa's 'מוגבל לספרים' message is recognized (as measured on 29)");
+            Check(!Tools.SaysLimited(new List<string> { "מידע: לא נמצאה כל תוצאה!" }) && !Tools.SaysLimited(null), "scope: other messages are not a limit");
+            string cw = Tools.ChooserWarning("Responsa 33.0.0.0: the database chooser has no control 1002");
+            Check(cw.Contains("control 1002") && cw.Contains("limited to them too") && cw.Contains("doctor"), "scope: a chooser that differs on another version: the search runs, with a warning that names the problem");
 
             // the real schema of search
             var defs = ToolDefs.Build(null);

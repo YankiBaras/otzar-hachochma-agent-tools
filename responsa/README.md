@@ -7,7 +7,7 @@ Lets an AI agent (Claude Code, Claude Desktop, or any MCP client) search and rea
 - `responsa-mcp.exe` starts **its own** `RESPONSA.exe` on a private Windows desktop that is never shown, so none of its windows ever appears on the user's screen. Responsa allows several instances, so the user's own Responsa keeps working normally.
 - It drives that instance only with Win32 messages to its own process:
   - search dialog, results window, "כתיבת מקורות"
-  - the search dialog's database chooser, when a search is limited to books (IT-789): a click posted to its own hidden tree window, not real mouse input
+  - the search dialog's database chooser: to limit a search to books (IT-789), a click posted to its own hidden tree window, not real mouse input; and to select every database before a search without books (IT-892)
   - Responsa's own File → Save, which writes Unicode text to the tool's temp folder; the tool reads the file and deletes it (see "The Save As window" below)
 - It never reads Responsa's content files (the books and their indexes) and never drives or ends the user's Responsa. It reads two small files:
   - `Responsa.env`, to find the data folder
@@ -27,6 +27,7 @@ Lets an AI agent (Claude Code, Claude Desktop, or any MCP client) search and rea
      ```
 4. Install the skill: copy `skill\responsa` to `%USERPROFILE%\.claude\skills\`, or upload it as a skill in Claude.
 5. Check: `responsa-mcp.exe doctor` first prints the Responsa version, the workspace file it found, every Responsa install found and the environment Responsa will get (`install:`). It then starts the private instance, runs a control search, opens one text, prints how the Save As window went (`save_dialog:`) and stops. It takes about 15 seconds. When something fails on your Responsa version, send this output.
+   - When a step gets stuck, `doctor` also prints `windows:`: every visible window of the private instance as it was at that moment, with its title, window class and button labels, and the titles of its inner (MDI) windows (IT-892). No other text of a window is printed. The same list ends the tool's error message.
 
 The Responsa disk (Disk-on-Key) must be connected, exactly as when the user runs Responsa.
 
@@ -52,8 +53,30 @@ The Responsa disk (Disk-on-Key) must be connected, exactly as when the user runs
   - It reads the result back from Responsa's own "רשימת המאגרים שנבחרו" view. The search runs only if that view shows exactly the named nodes; otherwise the instance is restarted and an error is returned. The search never runs wider than asked.
   - The reply's `scope` is that read-back.
 - **Afterwards.** The selection lives only in the tool's instance's memory. Measured on Responsa 29: confirming it writes nothing to the data folder, and the instance is never closed normally, so it is never saved. The user's own selection on disk is untouched.
-  - A later search without `books` would still be limited, even with `all_databases: true` (Responsa: "החיפוש מוגבל לספרים"). So the tool restarts its instance first (about 5 s). The new instance reads the user's saved selection again. The reply has a `note`, and earlier `search_id`s are gone.
+  - A later search without `books` runs on every database again (next section). The instance is not restarted, and earlier `search_id`s stay.
 - **Speed.** The first search with `books` reads the tree names once per server (measured 6–24 s, about 10,000 nodes); later ones add about 1–5 s. Narrowing to books does not make Responsa's search itself faster.
+
+## A search without `books` covers every database (IT-892)
+
+A pilot reported that when he chose a list of books in his own Responsa, the agent's searches were limited to the same books. Measured on Responsa 29:
+
+- A new instance reads the database selection saved in Responsa's data folder (`DATA\responsahgb.029` and the `[Hagbala]` part of `Responsa.ini`): the user's own choice.
+- "חיפוש בכל המאגרים" (`all_databases: true`) does not lift a books limit. With `דניאל` selected, `שבת חנוכה` found nothing, and Responsa said "החיפוש מוגבל לספרים. האם ברצונך לחפש בכל המאגרים?".
+
+So before a search without `books`, the tool opens its own instance's database chooser:
+
+- **Already everything:** every top-level node of the tree is selected (green). The chooser is cancelled, and nothing changes. This takes about 0.7 s, once per instance.
+- **Otherwise:** the tool presses the chooser's "בחר הכל", found by its label. If a node is still not selected after that, it is clicked, and each node is checked. Then the tool presses OK. This took 0.9 s on Responsa 29; clicking all 20 nodes took 8 s.
+  - The tool does this again after a search with `books`. Once it has selected everything on an instance, it does not open the chooser again until the next search with `books`.
+- **Measured on Responsa 29:** after this, `שבת חנוכה` found 193 results in 16 databases, with no limit message.
+- **The user's own selection is never used and never changed.** The chooser's OK changes only the instance's memory. Responsa saves the selection when it exits normally, and the tool's instance never does (it is terminated).
+  - Measured on Responsa 29, by hashing the data folder before and after: `responsahgb.029` keeps its bytes and time. In `Responsa.ini` only the `Report=` line changed, which Responsa writes on its own (see below); the `[Hagbala]` part did not change.
+  - The only other changes are the history lists listed below.
+- **What the reply says:**
+  - When the user's own Responsa was limited to books, the reply has a `scope_note` saying that the search ran on all databases and that the user's selection was not used or changed.
+  - If Responsa still says "מוגבל לספרים" after this, the reply has a `scope_warning`. That has not been seen.
+- **If the chooser cannot be used on a version** (it was measured on Responsa 29 only): the instance is restarted once, the search runs as before IT-892, and its reply has a `scope_warning` that names the problem. That server does not try the chooser again, so one difference never turns every search into an error.
+- A search **with** `books` behaves as before (previous section).
 
 ## What it leaves behind, and what it protects
 
@@ -77,6 +100,8 @@ The Responsa disk (Disk-on-Key) must be connected, exactly as when the user runs
 - **When the instance ends:** when the MCP client closes the server (stdin closes). An instance left by a server that crashed is ended the next time a server starts. Only instances the tool recorded are ended, after checking that the same process is still `RESPONSA.exe` with the recorded creation time. If that check cannot be read (the name or creation time of a running process), nothing is ended and the record is kept for the next start.
 - **Errors:**
   - If an operation gets stuck (a search or window that does not finish in time), or Responsa shows an internal error or an unknown window, the tool restarts its instance at once and says so. Nothing late from that operation can leak into the next call.
+  - A search that does not finish, and a Save As window that does not open, end their error message with the windows the instance showed: title, class and button labels (IT-892).
+  - `open_text` never takes a results window, or a results-by-database window, that an earlier search opened late as its text. It saves only while its own text window is the active one (IT-892).
   - A stored results window is used only while it is still a window of the tool's own instance.
 - **Temp files:** extracted text is deleted in the same call, even when saving fails. Each server has its own temp folder, removed at shutdown; folders of dead servers are removed at the next start.
 
@@ -94,6 +119,16 @@ The Responsa disk (Disk-on-Key) must be connected, exactly as when the user runs
 - **Report problems with the output of `responsa-mcp.exe doctor`.** Where a window of another version differs from Responsa 29 (a control the tool measured on 29 is missing, the Save As window is not recognized, or Responsa saves elsewhere), the tool returns an error that names the version and the step. It never returns a raw exception or text from another file.
 - **Several versions installed:** the tool collects every install it finds (the uninstall registry and `Program Files\Responsa*`) and uses the newest by file version. Its data folder (`Responsa.env`) and workspace file are those of that install. `status` and `doctor` list every install found under `responsa_installs`, with the one used marked `used: true`.
   - `RESPONSA_MCP_EXE` still overrides the choice. If it is set to a path that does not exist, the tool says so instead of falling back to another install.
+- **The results-by-database window (IT-892):** Responsa 29 shows the results per database in a dialog titled "N תוצאות", which the tool reads and confirms by the id it measured. A Responsa 33 pilot's search never finished: after the search, his Responsa shows a window titled "רשימת תוצאות לפי מאגרים", with a table, a pie chart and the buttons אישור / הרחבה / צמצום. The results window opens only after אישור, and the tool did not know that window.
+  - Its class and control ids were never measured. The tool recognizes it by its title alone, in any window class, as a top-level window or an inner (MDI) window.
+  - **אישור:** the tool reads the table if it is a list, and returns its rows as `by_database`. In each row, the first whole number is the count and the first other text is the name. It then presses the one button labelled "אישור" (or "OK"), and the window must close. The reply has `by_database_window`.
+  - **No single such button, or the window stays open:** the search stops with an error listing the windows. "הרחבה" and "צמצום" are never pressed.
+  - Tested against a scratch window with those parts (`build.ps1 -DialogTest`), not on Responsa 33 itself.
+- **Save As after a search with 0 results (Responsa 33, IT-892):** the same pilot's `doctor "שבת חנוכה"` found nothing, because his own selection limited the search to books. Then `open_text` failed: "the Save As window did not open".
+  - Not reproduced on Responsa 29: in the same order (books limit, a search with 0 results, then `open_text`), the text saved normally, and no late window appeared.
+  - The search without `books` is no longer limited (above).
+  - `open_text` now saves only while its own window is active, and ignores late results windows.
+  - If Save As still does not open, the error lists the instance's windows, so the next `doctor` output shows what was there instead.
 - **Distance order (IT-868):** Responsa 29 and 34 read `[a:b]` as min:max; Responsa 31 (measured by a pilot) as max:min and rejects `[1:3]` with "המרחק המקסימלי קטן מהמרחק המינימלי". On that message `search` swaps the two numbers of every `[a:b]` and runs the query once more, and says so in `ran_as` and `distance_note`. `doctor`'s control search goes through the same retry.
 
 ### The environment Responsa is started with (IT-868)
@@ -136,6 +171,12 @@ Now:
 `RESPONSA_MCP_SAVE_TRACE=<file>` (optional, for measuring) appends every save step to that file: the path, when Save was pressed, the windows Responsa showed, the file's size and times, and Responsa's CPU and I/O while the tool waits.
 
 `build.ps1 -DialogTest` drives this code against a scratch program's Save As windows on a private desktop: both kinds, a type that starts on the non-Unicode entry, a name reset after the window is shown, a program that saves elsewhere, a window that never keeps the path, and (IT-871) Responsa's "file exists" prompt: once, twice, and with a name that is not the tool's. No Responsa is needed.
+
+The same test (IT-892) shows a window like Responsa 33's "רשימת תוצאות לפי מאגרים", in a class that is not a dialog, with a list and the buttons אישור / הרחבה / צמצום. It checks three cases:
+
+- Only אישור is pressed, the window closes, and the list is read in name-first order.
+- A window without אישור: nothing is pressed, and the error lists its buttons.
+- A window that stays open: אישור is pressed twice, never another button, and then the search stops with an error.
 - **Which workspace file is protected:** the tool looks in `DATA\` for `responsaext1.0NN` (three digits, the first `0`; a longer name such as `responsaext1.029_` does not count). It decides once, each time its instance starts:
   - **One such file:** that file is protected, as described above.
   - **None:** the name this version is expected to create (`responsaext1.030` for Responsa 30; `.029` if the version cannot be read) is protected as a file that did not exist before, so a file only the tool's instance creates there is removed.
@@ -161,5 +202,5 @@ Now:
   - `SaveParse.cs`: parsing the saved files
 - `build.ps1 -Test`: builds and runs the offline tests (`test/OfflineTests.cs`, synthetic samples in `test/samples`).
 - `build.ps1 -DialogTest`: builds `test/SaveAsHost.cs` (a scratch program with a Save As window, never shipped) and `test/SaveDialogTest.cs`, and drives the Save As code against it on a private desktop. It needs no Responsa, shows nothing on screen and takes about a minute.
-- `test/live-mcp.ps1`: end-to-end test through MCP. It needs Responsa. Run it with PowerShell 7 (`pwsh`): the file is UTF-8 without a BOM.
+- `test/live-mcp.ps1`: end-to-end test through MCP. It needs Responsa. Run it with PowerShell 7 (`pwsh`): the file is UTF-8 without a BOM. IT-892: right after the `דניאל` scope, a search without `books` must find results in every database, with no limit message and no restart, and the `דניאל` `search_id` must still work.
 - Design notes and the measurements behind the IDs are in `docs/responsa-mcp-plan.md`. That file is local and not committed.

@@ -75,9 +75,19 @@ namespace ResponsaMcp
                 if (search != null && search.ContainsKey("hint")) { o.WriteLine("ERROR: " + search["hint"]); return 1; }
                 return 0;
             }
-            catch (ToolError e) { o.WriteLine("ERROR: " + e.Message); o.WriteLine("save_dialog: " + Ui.LastSave); return 1; }
+            catch (ToolError e) { o.WriteLine("ERROR: " + e.Message); o.WriteLine("save_dialog: " + Ui.LastSave); Windows(o); return 1; }
             // IT-827: anything else is reported too, never a raw exception without the context above
-            catch (Exception e) { o.WriteLine("ERROR (internal): " + e.GetType().Name + ": " + e.Message); o.WriteLine("save_dialog: " + Ui.LastSave); return 1; }
+            catch (Exception e) { o.WriteLine("ERROR (internal): " + e.GetType().Name + ": " + e.Message); o.WriteLine("save_dialog: " + Ui.LastSave); Windows(o); return 1; }
+        }
+
+        /// <summary>
+        /// IT-892: the private instance's windows as they were when the step got stuck (title, class, button labels), so
+        /// an unknown window of another Responsa version is diagnosed from this one output. They are listed when the
+        /// error happens, before the instance is restarted.
+        /// </summary>
+        static void Windows(StreamWriter o)
+        {
+            o.WriteLine("windows: " + (Ui.LastWindows ?? "(not listed: the error came before or outside a Responsa window step)"));
         }
 
         /// <summary>Removes temp folders of servers that are gone (a crash may have left extracted text there).</summary>

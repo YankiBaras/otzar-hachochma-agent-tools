@@ -50,6 +50,8 @@ namespace ResponsaMcp
                     new { Mode = "item-existsodd", Typed = true, Want = "error" },
                 };
                 foreach (var c in cases) Run(ui, host, root, c.Mode, c.Typed, c.Want);
+                // IT-892: Responsa 33's results-by-database window
+                foreach (var m in new[] { "bydb", "bydb-nook", "bydb-stays" }) ByDatabase(ui, host, root, m);
             }
             finally
             {
@@ -63,6 +65,58 @@ namespace ResponsaMcp
             }
             Console.WriteLine(string.Format("{0} passed, {1} failed", passed, failed));
             return failed == 0 ? 0 : 1;
+        }
+
+        /// <summary>
+        /// IT-892: drives Ui.ConfirmByDatabase against the host's "רשימת תוצאות לפי מאגרים" window (not a dialog class).
+        /// bydb: only "אישור" is pressed, the window closes, the table is read. bydb-nook: nothing is pressed, a StuckError
+        /// that lists the window and its buttons. bydb-stays: "אישור" twice (WM_COMMAND, then BM_CLICK), then a StuckError.
+        /// </summary>
+        static void ByDatabase(UiThread ui, string host, string root, string mode)
+        {
+            string dir = Path.Combine(root, mode);
+            Directory.CreateDirectory(dir);
+            string log = Path.Combine(dir, "host.log"), name = mode + ": ";
+            ui.Run(delegate ()
+            {
+                var si = new Native.STARTUPINFO(); si.cb = Marshal.SizeOf(si); si.lpDesktop = "WinSta0\\" + ui.DesktopName;
+                Native.PROCESS_INFORMATION pi;
+                string cmd = "\"" + host + "\" " + mode + " \"" + dir + "\" \"" + log + "\"";
+                if (!Native.CreateProcess(host, cmd, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, dir, ref si, out pi))
+                { Check(false, name + "could not start the host"); return 0; }
+                Native.CloseHandle(pi.hThread);
+                uint pid = (uint)pi.dwProcessId;
+                IntPtr w = IntPtr.Zero; var sw = Stopwatch.StartNew();
+                while (w == IntPtr.Zero && sw.ElapsedMilliseconds < 10000)
+                {
+                    w = Win.VisibleTops(pid).FirstOrDefault(h => Ui.IsByDatabaseTitle(Win.Text(h)));
+                    if (w == IntPtr.Zero) System.Threading.Thread.Sleep(100);
+                }
+                Check(w != IntPtr.Zero && Win.Class(w) != "#32770", name + "the window is shown, not as a dialog class (" + (w != IntPtr.Zero ? Win.Class(w) : "none") + ")");
+                var res = new Ui.SearchOutcome(); string outcome; string error = "";
+                try { Ui.ConfirmByDatabase(pid, w, res); outcome = "confirmed"; }
+                catch (StuckError e) { outcome = "stuck"; error = e.Message; Console.WriteLine("    " + e.Message); }
+                bool exited = Native.WaitForSingleObject(pi.hProcess, 3000) == Native.WAIT_OBJECT_0;
+                if (!exited) Native.TerminateProcess(pi.hProcess, 1);
+                Native.CloseHandle(pi.hProcess);
+                string pressed = File.Exists(log) ? string.Join(" ", File.ReadAllLines(log)) : "";
+                if (mode == "bydb")
+                {
+                    Check(outcome == "confirmed" && res.ByDatabaseWindow, name + "confirmed");
+                    Check(pressed == "PRESSED|1|&אישור", name + "only אישור was pressed (" + pressed + ")");
+                    Check(exited, name + "the window closed");
+                    Check(res.Breakdown.Count == 2 && res.Breakdown[0].Key == "תנ\"ך" && res.Breakdown[0].Value == 1234 && res.Breakdown[1].Value == 56,
+                        name + "the table was read, name-first order, total row left out (" + string.Join(", ", res.Breakdown.Select(k => k.Key + "=" + k.Value).ToArray()) + ")");
+                }
+                if (mode == "bydb-nook")
+                {
+                    Check(outcome == "stuck" && pressed == "", name + "no button was pressed, a StuckError (" + pressed + ")");
+                    Check(error.Contains("הרחבה / צמצום") && error.Contains("[Static]"), name + "the error lists the window's class and buttons");
+                }
+                if (mode == "bydb-stays")
+                    Check(outcome == "stuck" && pressed == "PRESSED|1|&אישור PRESSED|1|&אישור" && error.Contains("did not close"), name + "אישור twice, never another button, then a StuckError (" + pressed + ")");
+                return 0;
+            }, 60000);
         }
 
         static void Run(UiThread ui, string host, string root, string mode, bool typed, string want)

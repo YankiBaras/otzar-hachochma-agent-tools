@@ -10,6 +10,8 @@ The tools drive the user's own licensed Responsa program in a private, invisible
 ## Workflow
 
 1. `search` with an advanced-syntax query. Pass `all_databases: true` unless the question is about specific books; then pass `books` instead (see "Searching only some books").
+   - Without `books`, the search covers every database, even when the user limited their own Responsa to some books. The tool selects all databases in its own private instance; the user's own selection is never used or changed. When the user's selection was set aside, the reply has a `scope_note`; tell the user if it matters to them.
+   - A `scope_warning` means the tool could not make sure that every database was searched (on this Responsa version, or Responsa still said the search was limited to books). The results may be incomplete: say so, and ask the user to send the output of `responsa-mcp.exe doctor`.
 2. Look at `total` and `by_database`.
    - Too many results (Responsa refuses more than 32,000): narrow the query.
    - Zero results: broaden the query (prefixes, spellings, abbreviations, synonyms).
@@ -75,7 +77,7 @@ Use `books` when the question names books ("does Daniel mention Edom?", "what do
 - The reply's `scope` lists exactly what was searched, read back from Responsa. Quote it when you say where you looked.
 - `books` cannot be combined with `all_databases: true`.
 - The first search with `books` can take up to half a minute longer (the tool reads Responsa's tree once). Give it `timeout_sec` as usual; the tree reading has its own time limit.
-- The next search **without** `books` restarts the private instance to lift the limit (about 5 s). Its reply has a `note`, and earlier `search_id`s are gone. Group the scoped searches together.
+- The next search **without** `books` covers every database again. The tool selects them all first, in its own instance, in about a second. The instance is not restarted, and earlier `search_id`s stay.
 
 ## References for `open_text`
 
@@ -109,6 +111,7 @@ Rules:
 - **An error naming a control "measured on Responsa 29":** a window of this version differs from Responsa 29. Do not retry; ask the user to report it with the output of `doctor`.
 - **A start-up message about the disk:** the Responsa Disk-on-Key must be connected.
 - **"שגיאה מס' 15: לא ניתן לפתוח את הקובץ" (error 15), with a `hint`:** Responsa could not open a file. Seen when Responsa had no `TMP` variable (Claude Desktop does not pass it); the tool now completes the environment itself (`environment` in `status`). Do not retry more than once. Tell the user the `hint`: check the temp folder it names and the Responsa disk, and send the output of `responsa-mcp.exe doctor`.
+- **"the search did not finish"** or **"the Save As window did not open"**, ending with "Windows of the private instance: …": the tool met a window of this Responsa version that it does not know. The list names each window's title, type and buttons. Do not retry more than once. Ask the user to run `responsa-mcp.exe doctor` and send its output: its `windows:` line shows the same list.
 - **"unknown search_id":** only the last 3 searches are kept, and none survive a restart. Search again.
 - `close_windows` cleans up the private instance if things look stuck.
 - **Automatic restart.** If an operation gets stuck (a search that does not finish within `timeout_sec`, a window that does not open), or Responsa shows an internal error or an unknown window, the tool restarts its private instance at once. The error message then ends with "The private Responsa instance was restarted; try again."
@@ -120,4 +123,5 @@ Rules:
 
 - With several Responsa versions installed, the tool uses the newest. `status` lists every install found under `responsa_installs`; the one used has `used: true`.
 - The tools were tested live on Responsa 29. Other versions are expected to work and are not refused; `status` shows `responsa_version` and `version_tested`. When `version_tested` is false, the query syntax and references above are expected to work, but say so if something behaves unlike this skill.
+- Responsa 33 shows a window "רשימת תוצאות לפי מאגרים" after each search. The tool confirms it by its "אישור" button, and the reply then has `by_database_window`. This was built from a pilot's screenshots, not tested on Responsa 33 itself.
 - `status` also shows `workspace_file`: the workspace autosave the tool protects. The user can run `responsa-mcp.exe doctor` to see the same before anything starts.
