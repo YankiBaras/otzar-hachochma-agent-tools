@@ -102,6 +102,144 @@ namespace ResponsaMcp
                 items.Count == 0 ? "none" : string.Join(",", nums.ToArray()));
         }
 
+        // ------------------------------------------------------------------ IT-933: a text saved page by page
+        /// <summary>
+        /// IT-933: one "חלון" save split into its header line (Responsa 29 writes the title and the part shown, e.g.
+        /// "... סימן רסג הקדמה - סעיף ח"), and its body as saved (the '=' line and the closing '*' line removed, the rest
+        /// untouched, so the next page can be joined exactly).
+        /// </summary>
+        public static string PageBody(string saved, out string header)
+        {
+            bool startsBlank, endsBlank;
+            return PageBody(saved, out header, out startsBlank, out endsBlank);
+        }
+        static string PageBody(string saved, out string header, out bool startsBlank, out bool endsBlank)
+        {
+            header = null;
+            var lines = new List<string>(Lf(saved ?? "").Split('\n'));
+            int start = 0;
+            if (lines.Count > 1 && Regex.IsMatch(lines[1].Trim(), "^=+$")) { header = lines[0].Trim(); start = 2; }
+            int end = lines.Count;
+            while (end > start && lines[end - 1].Trim().Length == 0) end--;
+            if (end > start && Regex.IsMatch(lines[end - 1].Trim(), @"^\*[\*\s]*$")) end--;   // the closing '*' line
+            // a page that ends or starts with an empty line meets the next or last one at a paragraph break
+            endsBlank = end > start && lines[end - 1].Trim().Length == 0;
+            startsBlank = end > start && lines[start].Trim().Length == 0;
+            while (end > start && lines[end - 1].Trim().Length == 0) end--;
+            return string.Join("\n", lines.GetRange(start, end - start).ToArray());
+        }
+
+        /// <summary>Overlaps shorter than this are not trusted (a short repeat is more likely chance than the same line).</summary>
+        public const int MinOverlap = 12;
+
+        /// <summary>
+        /// IT-933: the longest end of `a` that `b` starts with (at least MinOverlap characters), compared with every run of
+        /// spaces and line breaks taken as one space; returns where in `b` the part after it starts, or -1 if none.
+        /// Whitespace is not compared because a page joins the last at a line break where the text has a space.
+        /// </summary>
+        public static int Overlap(string a, string b)
+        {
+            List<int> bAt;
+            string na = Squeeze(a, out bAt), nb = Squeeze(b, out bAt);
+            for (int k = Math.Min(na.Length, nb.Length); k >= MinOverlap; k--)
+                if (string.CompareOrdinal(na, na.Length - k, nb, 0, k) == 0) return bAt[k - 1] + 1;
+            return -1;
+        }
+        /// <summary>Whitespace runs as one space, the ends trimmed; `at[i]` is where character i came from.</summary>
+        static string Squeeze(string s, out List<int> at)
+        {
+            var sb = new StringBuilder(); at = new List<int>();
+            bool space = false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (char.IsWhiteSpace(s[i])) { space = sb.Length > 0; continue; }
+                if (space) { sb.Append(' '); at.Add(i - 1); space = false; }
+                sb.Append(s[i]); at.Add(i);
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// IT-933: joins the "חלון" saves of one text, taken one page down from each other. Measured on Responsa 29: a
+        /// page starts where the last one ended (then nothing repeats) or repeats its partly shown last line (121 chars
+        /// at the default window size); the last page, stopped at the end of the text, repeats more. The repeat is found
+        /// as the longest overlap and kept once; without one the pages are adjacent (joined at a paragraph break when
+        /// either page shows an empty line there). Joined this way the pages of שו"ע או"ח רסג gave exactly the text of
+        /// one "הכל" save. Lines are trimmed and runs of empty lines kept as one.
+        /// </summary>
+        public static string MergePages(IList<string> saves, out string firstHeader, out string lastHeader)
+        {
+            firstHeader = lastHeader = null;
+            string merged = null; bool lastEndsBlank = false;
+            foreach (var s in saves)
+            {
+                string header; bool startsBlank, endsBlank;
+                string body = Clean(PageBody(s, out header, out startsBlank, out endsBlank));
+                if (firstHeader == null) firstHeader = header;
+                lastHeader = header;
+                if (merged == null) merged = body;
+                else
+                {
+                    int cut = Overlap(merged, body);
+                    if (cut >= 0) merged = Clean(merged + body.Substring(cut));
+                    else merged = merged + (lastEndsBlank || startsBlank ? "\n\n" : "\n") + body;
+                }
+                lastEndsBlank = endsBlank;
+            }
+            return merged ?? "";
+        }
+
+        /// <summary>Lines trimmed at the end, runs of empty lines kept as one, the whole trimmed.</summary>
+        public static string Clean(string text)
+        {
+            var sb = new StringBuilder(); bool blank = false;
+            foreach (var raw in Lf(text).Split('\n'))
+            {
+                string line = raw.TrimEnd();
+                if (line.Length == 0) { if (!blank && sb.Length > 0) sb.Append('\n'); blank = true; continue; }
+                blank = false; sb.Append(line).Append('\n');
+            }
+            return sb.ToString().Trim();
+        }
+        static string Lf(string s) { return s.Replace("\r\n", "\n"); }
+
+        /// <summary>
+        /// IT-933 (review round 1): after the first page, how many more "חלון" pages the request needs, and whether the
+        /// page cap stops it first. Returns "pages" or "cap" (more than maxPages in all: the call stops at maxPages
+        /// pages, truncated, and the rest is not saved). Never "הכל": once a page of a text is saved and counted, a
+        /// "הכל" save of the same text would count that page a second time with the whole source. The whole text is
+        /// estimated from the view: `lines` lines a page, `max` the last first line, so about max + lines lines, at
+        /// chars1 / lines characters a line.
+        /// </summary>
+        public static string PlanRest(int chars1, int lines, int pos, int max, int maxChars, int pagesSoFar, int maxPages, out int pages, out long estimatedTotal)
+        {
+            lines = Math.Max(1, lines); chars1 = Math.Max(1, chars1);
+            estimatedTotal = (long)chars1 * (max + lines) / lines;
+            int toEnd = Math.Max(1, (int)Math.Ceiling((max - pos) / (double)lines));   // more pages to the end (the last one stops at max)
+            long want = Math.Min(maxChars, estimatedTotal) - (long)chars1 * pagesSoFar;
+            pages = Math.Min(toEnd, Math.Max(1, (int)Math.Ceiling(want / (double)chars1)));
+            if (pagesSoFar + pages > maxPages) { pages = Math.Max(0, maxPages - pagesSoFar); return "cap"; }
+            return "pages";
+        }
+
+        /// <summary>
+        /// IT-933 (review round 1): characters in a line of the maximized text window, as measured on Responsa 29
+        /// (שו"ע או"ח רסג: 2,659 characters in a page of 29 lines, 91.7 a line).
+        /// </summary>
+        public const int CharsPerLine = 92;
+
+        /// <summary>
+        /// IT-933: before anything is saved, whether one "הכל" save is the cheapest way to answer: the text has more than
+        /// one page (max &gt; 0), its page height is known (`lines`, from a page down and back, which saves nothing), and
+        /// at CharsPerLine the whole text, about (max + lines) lines, fits in maxChars. Then pages would save all of it
+        /// too, and each page past the first repeats part of the last (measured on 29: 3 pages of שו"ע או"ח רסג counted
+        /// 17,019, one "הכל" 12,283). This is decided only before the first save; after a page, never "הכל" (PlanRest).
+        /// </summary>
+        public static bool AllAtOnce(int max, int lines, int maxChars)
+        {
+            return max > 0 && lines > 0 && (long)(max + lines) * CharsPerLine <= maxChars;
+        }
+
         /// <summary>Text file: source title, a line of '=', the text, and a closing line of '*'.</summary>
         public static string ParseText(string text, out string title)
         {

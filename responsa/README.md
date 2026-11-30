@@ -8,10 +8,11 @@ Lets an AI agent (Claude Code, Claude Desktop, or any MCP client) search and rea
 - It drives that instance only with Win32 messages to its own process:
   - search dialog, results window, "כתיבת מקורות"
   - the search dialog's database chooser: to limit a search to books (IT-789), a click posted to its own hidden tree window, not real mouse input; and to select every database before a search without books (IT-892)
-  - Responsa's own File → Save, which writes Unicode text to the tool's temp folder; the tool reads the file and deletes it (see "The Save As window" below)
-- It never reads Responsa's content files (the books and their indexes) and never drives or ends the user's Responsa. It reads two small files:
+  - Responsa's own File → Save, which writes Unicode text to the tool's save folder; the tool reads the file and deletes it (see "The Save As window" below). A text is saved page by page, only as much as the call asks for (see "Responsa's weekly save quota" below).
+- It never reads Responsa's content files (the books and their indexes) and never drives or ends the user's Responsa. It reads three small files:
   - `Responsa.env`, to find the data folder
   - the workspace autosave `DATA\responsaext1.029` (on Responsa 29; see "Responsa versions" below), which it copies, compares and may put back
+  - `Responsa.ini`, **read only**, for Responsa's weekly save counter (IT-933)
 - It changes no option through Responsa's Options dialog. It does switch its own instance to advanced search and may tick "search all databases"; Responsa keeps such choices in its workspace autosave, which the tool protects.
 - It is a single exe with nothing to install. It is built with the C# compiler that ships with Windows (.NET Framework 4.x), as x86 to match Responsa. MCP runs over stdio only, with no network port.
 
@@ -35,10 +36,10 @@ The Responsa disk (Disk-on-Key) must be connected, exactly as when the user runs
 
 | Tool | Does |
 |---|---|
-| `status` | Starts the private instance if needed; reports install, version (`responsa_version`, `version_tested`), every install found (`responsa_installs`, the one used marked), the workspace file it protects (`workspace_file`), whether Responsa's environment had to be completed (`environment`) and open searches. |
+| `status` | Starts the private instance if needed; reports install, version (`responsa_version`, `version_tested`), every install found (`responsa_installs`, the one used marked), the workspace file it protects (`workspace_file`), whether Responsa's environment had to be completed (`environment`), open searches, and Responsa's weekly save quota (`save_quota`, IT-933). |
 | `search` | Advanced-syntax query. Returns the total, results per database, and the first results (source line + snippet), up to 50. Optional `books`: search only named books (see below). |
 | `get_results` | Another page of a search (≤ 50). The last 3 searches are kept. Each result has its real number `n` in the search. If Responsa's save holds anything but exactly the asked results, nothing is returned: the call fails and the instance is restarted (earlier `search_id`s are gone). |
-| `open_text` | One unit of text by reference (`בבלי ברכות כז ב`, `שוע אוח רסג`), up to 60,000 characters. `source` is never empty. When several sources match, `candidates` (first 20) and `opened` name them. |
+| `open_text` | One unit of text by reference (`בבלי ברכות כז ב`, `שוע אוח רסג`), up to `max_chars` (default 5,000, at most 60,000). Only that much is saved, page by page (IT-933): `saved`, `saved_part`, `truncated` and `save_quota` say what was saved and what Responsa counted. `source` is never empty. When several sources match, `candidates` (first 20) and `opened` name them. |
 | `close_windows` | Closes the result and text windows of the private instance. |
 
 ## Searching only some books (IT-789)
@@ -78,6 +79,30 @@ So before a search without `books`, the tool opens its own instance's database c
 - **If the chooser cannot be used on a version** (it was measured on Responsa 29 only): the instance is restarted once, the search runs as before IT-892, and its reply has a `scope_warning` that names the problem. That server does not try the chooser again, so one difference never turns every search into an error.
 - A search **with** `books` behaves as before (previous section).
 
+## Responsa's weekly save quota (IT-933)
+
+Responsa limits how much text can be saved on one PC in 7 days. A pilot on Responsa 34 found this; the format was checked here on Responsa 29:
+
+- **The counter:** `Responsa.ini`, section `[FileSavingParams]`, key `Report=`: entries `DDMMYY<amount>`, one per day. Responsa updates the day's total after each text save (on 29, `3011261457,` became `3011263516,` after one save).
+- **The limit:** before each **text** save Responsa adds up the last 7 days. Above about 800,000 it adds an entry `99MMYY800000` and refuses every text save with "תקלה פנימית מס' 430" until the window passes. **This blocks the user's own saves in their own Responsa too.** Saving search results is not counted (`test/live-mcp.ps1` checks this).
+- **What is counted is not the characters saved.** Measured on 29: a Talmud page, 3,167 characters saved, added 3,122; a Shulchan Aruch siman with its commentary marks, 5,430 characters, added 12,283.
+
+**Hard rule.** The quota is set by Bar-Ilan, the rights holder, and relates to the license's limits on bulk extraction. The tool never writes, resets, edits or works around `Report=` or any other quota data, and never tries to make Responsa skip or miscount a save. It only reads the counter, saves less, and stops before the limit. Yanki and the development manager agreed on this on 2026-11-30.
+
+What the tool does:
+
+- **Saves less.** Responsa's text window offers Save → "הקטע הנבחר" (the selection), "חלון" (what the window shows) and "הכל" (all). Before IT-933, `open_text` saved "הכל" every time. Now it maximizes its own text window and saves "חלון", one page at a time, paging down between saves, until `max_chars` is reached or the text ends. The pages are joined where they repeat each other. On 29 the joined pages of `שוע אוח רסג` were exactly the text of one "הכל" save.
+  - A short text that `max_chars` covers anyway is saved with one "הכל" save. That counts less than its pages, because each page after the first repeats part of the one before. This is decided **before any save**: the page height is measured by a page down and back (scrolling saves nothing), and the text is estimated at about 92 characters a line (measured on 29). After a page has been saved, the tool never saves "הכל" of the same text, which would count that page again with the whole source (review round 1).
+  - At most 10 pages are saved in one call. A longer text stops there, `truncated`, and the rest is not saved.
+  - The default `max_chars` is 5,000 (it was 20,000).
+  - Measured on 29: a maximized "חלון" page is about 2,600 characters, and for a Shulchan Aruch siman it counted 5,000 to 6,200. "הכל" of that siman counted 12,283.
+- **Reads the counter, read only.** `SaveQuota` reads `Report=` of the install in use (shared, never locked), adds up the last 7 days and detects the block entry. `status` and `doctor` show it as `save_quota`: `state` (`none`, `ok`, `near` from 75%, `blocked`, `unknown`, `unreadable`), the use of the last 7 days, the limit, and when it frees.
+- **Stops before the limit.** Before each save it reads the counter again. A save that could reach the limit is not made. The message says that the user's own saving would be blocked too, and when there is room again. Pages already saved are returned, with `quota_stop` (and `truncated`). A page is estimated at what the last page of the same call added, times 1.5; the first page at 15,000.
+- **Measures, never assumes.** Every `open_text` reply has `save_quota.added_by_this_call`, read from the counter before and after.
+- **Explains error 430.** If Responsa still refuses with error 430, the error says that the weekly quota is used up, for the user's own Responsa too, and until when.
+- **A view that cannot be paged** (no readable scroll bar, seen on no version so far) falls back to one "הכל" save. Its estimate before saving (60,000) is a guess and can be lower than what Responsa counts for a long text; then Responsa's own error 430, explained as above, is the backstop.
+- **Unknown format.** If the counter's format is not understood on a version, `state` is `unknown`. Nothing is shown as usage, nothing is guessed, and nothing is stopped because of it.
+
 ## What it leaves behind, and what it protects
 
 - **Search history:** the agent's searches go into Responsa's former-queries list (`DATA\responsahst.029`), and opened texts into the former-texts list (`responsahis.029`). These lists are shared with the user's Responsa; that is how Responsa works.
@@ -103,11 +128,13 @@ So before a search without `books`, the tool opens its own instance's database c
   - A search that does not finish, and a Save As window that does not open, end their error message with the windows the instance showed: title, class and button labels (IT-892).
   - `open_text` never takes a results window, or a results-by-database window, that an earlier search opened late as its text. It saves only while its own text window is the active one (IT-892).
   - A stored results window is used only while it is still a window of the tool's own instance.
-- **Temp files:** extracted text is deleted in the same call, even when saving fails. Each server has its own temp folder, removed at shutdown; folders of dead servers are removed at the next start.
+- **Temp files:** extracted text is deleted in the same call, even when saving fails. Every save goes to one folder that stays, `%LOCALAPPDATA%\ResponsaMcp\save`, under its own GUID file name, so two servers never share a file. At the next start, files there older than 6 hours (left by a server that stopped mid-save) are removed, and so are the per-server temp folders of earlier versions.
+  - **Why the folder stays (IT-933):** Responsa remembers the folder of its last save (`Sh_private` in `Responsa.ini`) and opens the user's own Save As there. A pilot on Responsa 34 found it left on the tool's per-server temp folder, which the tool had deleted. Measured on Responsa 29, `Sh_private` did not change after the tool's saves. The tool never edits that key; Responsa writes it itself.
 
 ## Limits
 
-- Per call: at most 50 results and 60,000 characters of text. Extraction is meant to be small and per question.
+- Per call: at most 50 results and 60,000 characters of text (at most 10 pages). Extraction is meant to be small and per question.
+- Responsa's weekly text-save quota (see above). Search results are not counted.
 - Responsa refuses searches with more than 32,000 results.
 - One search at a time per server. Each MCP client process gets its own private instance.
 - Tested live on Responsa 29.0 (ResponsaCD29C, "29 ragil DISKLESS") on Windows 11. Other versions: see below.
@@ -199,8 +226,9 @@ The same test (IT-892) shows a window like Responsa 33's "רשימת תוצאו�
   - `SaveDialog.cs`: recognizing and filling the Save As window, both kinds (IT-827)
   - `UiThread.cs`: the private desktop and the error types
   - `Native.cs`: Win32
-  - `SaveParse.cs`: parsing the saved files
+  - `SaveParse.cs`: parsing the saved files; joining the pages of a text (IT-933)
+  - `SaveQuota.cs`: Responsa's weekly save counter, read only (IT-933)
 - `build.ps1 -Test`: builds and runs the offline tests (`test/OfflineTests.cs`, synthetic samples in `test/samples`).
 - `build.ps1 -DialogTest`: builds `test/SaveAsHost.cs` (a scratch program with a Save As window, never shipped) and `test/SaveDialogTest.cs`, and drives the Save As code against it on a private desktop. It needs no Responsa, shows nothing on screen and takes about a minute.
-- `test/live-mcp.ps1`: end-to-end test through MCP. It needs Responsa. Run it with PowerShell 7 (`pwsh`): the file is UTF-8 without a BOM. IT-892: right after the `דניאל` scope, a search without `books` must find results in every database, with no limit message and no restart, and the `דניאל` `search_id` must still work.
+- `test/live-mcp.ps1`: end-to-end test through MCP. It needs Responsa. Run it with PowerShell 7 (`pwsh`): the file is UTF-8 without a BOM. IT-892: right after the `דניאל` scope, a search without `books` must find results in every database, with no limit message and no restart, and the `דניאל` `search_id` must still work. IT-933: it reads today's `Report=` entry (read only) before and after every call. Searches and `get_results` must add nothing, each `open_text` must report what the counter shows, and `שוע אוח רסג` saved page by page must equal one "הכל" save. One run adds about 50,000 to the counter on 29.
 - Design notes and the measurements behind the IDs are in `docs/responsa-mcp-plan.md`. That file is local and not committed.

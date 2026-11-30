@@ -69,6 +69,14 @@ namespace ResponsaMcp
         public const uint LB_GETCOUNT = 0x18B, LB_GETCURSEL = 0x188, LB_SETCURSEL = 0x186, LB_GETTEXT = 0x189, LB_GETTEXTLEN = 0x18A;
         public const uint LVM_GETITEMCOUNT = 0x1004, LVM_GETITEMTEXTW = 0x1073;
         public const uint PSM_SETCURSEL = 0x465;
+        // IT-933: the text view's own vertical scroll bar, read and paged without saving anything
+        public const uint WM_VSCROLL = 0x115, WM_MDIMAXIMIZE = 0x225;
+        public const int SB_VERT = 1, SB_PAGEDOWN = 3, SB_TOP = 6, GWL_STYLE = -16, WS_VSCROLL = 0x00200000;
+        [StructLayout(LayoutKind.Sequential)] public struct SCROLLINFO { public uint cbSize, fMask; public int nMin, nMax; public uint nPage; public int nPos, nTrackPos; }
+        [DllImport("user32.dll")] public static extern bool GetScrollInfo(IntPtr h, int bar, ref SCROLLINFO si);
+        [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
+        [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+        [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
         const uint SMTO_ABORTIFHUNG = 0x0002;
         public const uint DESKTOP_ALL = 0x01FF;
         const uint PROC_VM = 0x0008 | 0x0010 | 0x0020 | 0x0400;
@@ -102,6 +110,7 @@ namespace ResponsaMcp
             return (int)r > 0 ? sb.ToString().Trim() : "";
         }
         public static void SetText(IntPtr h, string s) { IntPtr r; Native.SendMessageTimeout(h, Native.WM_SETTEXT, IntPtr.Zero, s, 0x0002, 5000, out r); }
+        public static Native.RECT Rect(IntPtr h) { Native.RECT r; Native.GetWindowRect(h, out r); return r; }
         public static string Class(IntPtr h) { var sb = new StringBuilder(256); Native.GetClassName(h, sb, 256); return sb.ToString(); }
         public static uint Pid(IntPtr h) { uint p; Native.GetWindowThreadProcessId(h, out p); return p; }
 

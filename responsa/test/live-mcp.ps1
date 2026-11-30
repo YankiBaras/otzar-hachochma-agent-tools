@@ -22,6 +22,11 @@ $calls = @(
   @{ jsonrpc = '2.0'; id = 8; method = 'tools/call'; params = @{ name = 'open_text'; arguments = @{ reference = 'שוע אוח רסג'; max_chars = 800 } } },
   @{ jsonrpc = '2.0'; id = 9; method = 'tools/call'; params = @{ name = 'open_text'; arguments = @{ reference = 'שבת ד ב'; max_chars = 500 } } },
   @{ jsonrpc = '2.0'; id = 10; method = 'tools/call'; params = @{ name = 'open_text'; arguments = @{ reference = 'בבלי ברכות סה א' } } },
+  # IT-933: the same text page by page to its end (max_chars 5500: over the text's 5,184 chars, under the 62 lines x 92
+  # = 5,704 estimated, so not one "all"), then with max_chars 7000, which covers it: one "all" save, decided before any
+  # save (review round 1: paged it counted 17,019, "all" 12,283). The joined pages must be the same text.
+  @{ jsonrpc = '2.0'; id = 101; method = 'tools/call'; params = @{ name = 'open_text'; arguments = @{ reference = 'שוע אוח רסג'; max_chars = 5500 } } },
+  @{ jsonrpc = '2.0'; id = 102; method = 'tools/call'; params = @{ name = 'open_text'; arguments = @{ reference = 'שוע אוח רסג'; max_chars = 7000 } } },
   @{ jsonrpc = '2.0'; id = 11; method = 'tools/call'; params = @{ name = 'search'; arguments = @{ query = 'x'; limit = 99 } } },
   @{ jsonrpc = '2.0'; id = 12; method = 'tools/call'; params = @{ name = 'status'; arguments = @{} } },
   @{ jsonrpc = '2.0'; id = 13; method = 'tools/call'; params = @{ name = 'close_windows'; arguments = @{} } },
@@ -42,6 +47,18 @@ $calls = @(
   @{ jsonrpc = '2.0'; id = 20; method = 'tools/call'; params = @{ name = 'search'; arguments = @{ query = '#מקוה [1:3] #טהרה'; all_databases = $true; limit = 1 } } },
   @{ jsonrpc = '2.0'; id = 21; method = 'tools/call'; params = @{ name = 'search'; arguments = @{ query = '#מקוה [1:3] #טהרה'; limit = 1 } } }
 )
+# IT-933: Responsa's weekly text-save counter, READ ONLY (Report= in Responsa.ini). Today's entry, before and after each call.
+$ini = Get-ChildItem "$env:PUBLIC\Documents" -Directory -Filter 'Responsa*' -EA SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'Responsa.ini' } | Where-Object { Test-Path $_ } | Sort-Object { (Get-Item $_).LastWriteTime } | Select-Object -Last 1
+function Today-Count {
+  if (-not $ini) { return -1 }
+  $fs = [IO.FileStream]::new($ini, 'Open', 'Read', 'ReadWrite, Delete')
+  try { $t = ([IO.StreamReader]::new($fs, [Text.Encoding]::Default, $true)).ReadToEnd() } finally { $fs.Dispose() }
+  $m = [regex]::Match($t, '(?m)^Report=(.*)$'); if (-not $m.Success) { return 0 }
+  $day = (Get-Date).ToString('ddMMyy'); $sum = 0
+  foreach ($e in $m.Groups[1].Value.Trim().Split(',')) { $e = $e.Trim(); if ($e.StartsWith($day) -and $e.Length -gt 6) { $sum += [long]$e.Substring(6) } }
+  return $sum
+}
+"Responsa.ini: $ini; counted today before the test: $(Today-Count)"
 $psi = New-Object Diagnostics.ProcessStartInfo $exe
 $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
 $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
@@ -62,6 +79,7 @@ foreach ($c in $calls) {
   }
   $line = $c | ConvertTo-Json -Depth 10 -Compress
   $sw = [Diagnostics.Stopwatch]::StartNew()
+  $count0 = Today-Count
   $in.WriteLine($line)
   if (-not $c.ContainsKey('id')) { continue }
   $resp = $p.StandardOutput.ReadLine()
@@ -69,10 +87,28 @@ foreach ($c in $calls) {
   $short = if ($resp.Length -gt $Width) { $resp.Substring(0, $Width) + '...' } else { $resp }
   "[{0}] {1} ({2:N1}s)`n    {3}" -f $c.id, $label, $sw.Elapsed.TotalSeconds, $short
   $name = $c.params.name
+  $count1 = Today-Count; $added = $count1 - $count0
+  if ($name) { "    Report= today: $count0 -> $count1 (+$added)" }
+  # IT-933: searches and results saves are not counted (pilot's finding, checked here on 29)
+  if ($name -eq 'search' -or $name -eq 'get_results') { Assert ($added -eq 0) "[$($c.id)] $name added nothing to Report= (+$added)" }
+  if ($name -eq 'status' -and $resp -notmatch '"isError":true') {
+    $st = ($resp | ConvertFrom-Json).result.content[0].text | ConvertFrom-Json
+    Assert ($st.save_quota.state -in @('ok', 'near', 'none') -and $st.save_quota.used_last_7_days -ge $count1) "[$($c.id)] status shows save_quota: $($st.save_quota.state), $($st.save_quota.used_last_7_days) of $($st.save_quota.limit)"
+  }
   # IT-868: open_text's source is never empty; several matches name the one opened
   if ($name -eq 'open_text' -and $resp -notmatch '"isError":true') {
     $ob = ($resp | ConvertFrom-Json).result.content[0].text | ConvertFrom-Json
     Assert ([string]$ob.source).Trim().Length -gt 0 "[$($c.id)] open_text source is filled: $($ob.source)"
+    # IT-933: what it says it added is what the counter shows; it says how it saved
+    "    saved: $($ob.saved); part: $($ob.saved_part); chars $(([string]$ob.text).Length), total $($ob.chars_total)$($ob.chars_total_estimate); truncated $($ob.truncated)"
+    Assert ($ob.save_quota.added_by_this_call -eq $added) "[$($c.id)] save_quota.added_by_this_call $($ob.save_quota.added_by_this_call) = Report= delta $added"
+    if ($c.params.arguments.max_chars -le 800) { Assert ($ob.saved -eq 'window, 1 page' -and $ob.truncated) "[$($c.id)] a small max_chars saves one window page: $($ob.saved)" }
+    if ($c.id -eq 101) { Assert ($ob.saved -like 'window, * pages' -and -not $ob.truncated) "[101] the whole text page by page: $($ob.saved)"; $script:paged = $ob.text }
+    if ($c.id -eq 102) {
+      Assert ($ob.saved -like 'all*' -and -not $ob.truncated) "[102] a short text that max_chars covers is one 'all' save: $($ob.saved)"
+      $norm = { param($x) ([string]$x -replace '\s+', ' ').Trim() }
+      Assert ((& $norm $script:paged) -eq (& $norm $ob.text)) "[102] the pages of [101] joined are the same text as one 'all' save ($((& $norm $script:paged).Length) / $((& $norm $ob.text).Length) chars)"
+    }
     if ($ob.note) { Assert ($ob.opened -and @($ob.candidates).Count -gt 1) "[$($c.id)] several matches: opened and candidates given" }
   }
   if ($name -ne 'search' -and $name -ne 'get_results') { continue }

@@ -22,9 +22,12 @@ namespace ResponsaMcp
             Instance.CleanupOrphans(stateDir);   // copies it cannot settle stay as *.kept.* and are listed by `status`
             CleanupTemp(stateDir);
 
-            // One private desktop and one temp folder per server process, so two MCP clients never share anything.
-            string me = Process.GetCurrentProcess().Id + "-" + Proc.Self();
-            string tmpDir = Path.Combine(stateDir, "tmp", me);
+            // One private desktop per server process, so two MCP clients never share a window.
+            // IT-933: Responsa (34, a pilot) remembers the folder of its last save (Sh_private in Responsa.ini) and opens the
+            // user's own Save As there. A per-process temp folder is deleted when the server stops, so the user's Save As
+            // opened in a folder that no longer exists. Saves now go to one folder that stays; every save has its own GUID
+            // name, so servers never share a file, and each file is deleted right after it is read (Tools.DeleteSaves).
+            string tmpDir = Path.Combine(stateDir, SaveFolderName);
             var ui = new UiThread("ResponsaMcp-" + Process.GetCurrentProcess().Id);
             ui.Start();
             var inst = new Instance(ui, stateDir);
@@ -35,7 +38,6 @@ namespace ResponsaMcp
                 if (stopped) return;
                 stopped = true;
                 try { inst.Stop(); } catch { }
-                try { Directory.Delete(tmpDir, true); } catch { }
                 try { ui.Shutdown(); } catch { }
             };
             AppDomain.CurrentDomain.ProcessExit += delegate { shutdown(); };
@@ -69,7 +71,9 @@ namespace ResponsaMcp
                 o.WriteLine("status: " + McpServer.Serialize(tools.Status()));
                 var search = tools.Search(query, 1, null, 3, 180) as Dictionary<string, object>;
                 o.WriteLine("search: " + McpServer.Serialize(search));
-                o.WriteLine("open_text: " + Trim(McpServer.Serialize(tools.OpenText("בבלי ברכות ב א", 600, 30))));
+                // IT-933: one page of a short text; skipped, not failed, when Responsa's weekly save quota does not allow it
+                try { o.WriteLine("open_text: " + Trim(McpServer.Serialize(tools.OpenText("בבלי ברכות ב א", 600, 30)))); }
+                catch (QuotaError e) { o.WriteLine("open_text: skipped: " + e.Message); }
                 o.WriteLine("save_dialog: " + Ui.LastSave);   // IT-827: which Save As window this version showed
                 // IT-868: Responsa's error 15 in the control search is a failure, not a pass with 0 results
                 if (search != null && search.ContainsKey("hint")) { o.WriteLine("ERROR: " + search["hint"]); return 1; }
@@ -90,9 +94,19 @@ namespace ResponsaMcp
             o.WriteLine("windows: " + (Ui.LastWindows ?? "(not listed: the error came before or outside a Responsa window step)"));
         }
 
+        /// <summary>IT-933: the folder every save goes to; it stays, so Responsa's remembered save folder always exists.</summary>
+        public const string SaveFolderName = "save";
+        /// <summary>IT-933: a save file older than this was left by a server that stopped mid-save; it is removed.</summary>
+        static readonly TimeSpan StaleSave = TimeSpan.FromHours(6);
+
         /// <summary>Removes temp folders of servers that are gone (a crash may have left extracted text there).</summary>
         static void CleanupTemp(string stateDir)
         {
+            // IT-933: files in the save folder that no running server can still be reading; the folder itself stays
+            string saves = Path.Combine(stateDir, SaveFolderName);
+            if (Directory.Exists(saves))
+                foreach (var f in Directory.GetFiles(saves))
+                    try { if (DateTime.UtcNow - File.GetLastWriteTimeUtc(f) > StaleSave) File.Delete(f); } catch { }
             string root = Path.Combine(stateDir, "tmp");
             if (!Directory.Exists(root)) return;
             foreach (var f in Directory.GetFiles(root)) { try { File.Delete(f); } catch { } }   // files of version 1.0

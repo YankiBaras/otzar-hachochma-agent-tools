@@ -16,10 +16,23 @@ The tools drive the user's own licensed Responsa program in a private, invisible
    - Too many results (Responsa refuses more than 32,000): narrow the query.
    - Zero results: broaden the query (prefixes, spellings, abbreviations, synonyms).
 3. Read the snippets. Use `get_results` for more (at most 50 per call).
-4. To read a result in full, call `open_text` with a reference built from its source line (see "References" below). Each call returns one unit: an amud, a chapter, a siman or a teshuva.
+4. To read more of a result than its snippet, call `open_text` with a reference built from its source line (see "References" below). Each call opens one unit: an amud, a chapter, a siman or a teshuva. Open texts sparingly: see "Responsa's weekly save quota" below.
 5. **Cite exactly the source line Responsa returned** (`source`). Never invent a reference. Quote the text as returned; do not "fix" it.
 
 Keep extraction small and to the point of the question. Don't page through whole result sets or read whole books.
+
+## Responsa's weekly save quota (`open_text`)
+
+Responsa counts every text the tool saves to read it, per PC, over 7 days. Above about 800,000 Responsa blocks **all** text saving on the PC for days, the user's own saves in their own Responsa included (its "internal error 430"). Searches and `get_results` are not counted.
+
+- **Prefer snippets.** Answer from `search` and `get_results` snippets when they are enough. Open a text only when the question needs more of it.
+- **Ask for little.** `open_text` saves only the start of the text, page by page, up to `max_chars` (default 5,000), at most 10 pages a call. Give a small `max_chars` (2,000–5,000) unless the whole unit is really needed. A short unit that `max_chars` covers is saved whole at once.
+- **Long texts.** If `more` says only the first 10 pages were saved, the rest was not saved and cannot be read with a larger `max_chars`. Quote from what you have, or search for the part you need.
+- **Read the reply.** `saved` says how it was saved (`window, N pages` or `all`). `truncated: true` with `more` means only the start was saved; ask again with a larger `max_chars` only if needed. `save_quota` shows what this call added and the use of the last 7 days.
+- **Near the limit.** A `quota_warning` means the quota is 75% used or more. Tell the user, and open texts only when essential.
+- **`quota_stop`.** A reply with `quota_stop` saved some pages, then stopped because the next page could reach the quota. The text is only the start (`truncated`). Use it, tell the user what `quota_stop` says, and do not ask for more.
+- **Stopped or blocked.** If `open_text` refuses because the quota could be reached, or Responsa says error 430, tell the user exactly what the message says: saving is blocked for their own Responsa too, until the date it gives. Do not retry `open_text`; keep using search snippets. `status` shows the quota (`save_quota`).
+- The tool only reads this counter. It never changes or works around it, and neither may you: do not suggest editing `Responsa.ini`.
 
 ## Query language (advanced search)
 
@@ -112,6 +125,7 @@ Rules:
 - **A start-up message about the disk:** the Responsa Disk-on-Key must be connected.
 - **"שגיאה מס' 15: לא ניתן לפתוח את הקובץ" (error 15), with a `hint`:** Responsa could not open a file. Seen when Responsa had no `TMP` variable (Claude Desktop does not pass it); the tool now completes the environment itself (`environment` in `status`). Do not retry more than once. Tell the user the `hint`: check the temp folder it names and the Responsa disk, and send the output of `responsa-mcp.exe doctor`.
 - **"the search did not finish"** or **"the Save As window did not open"**, ending with "Windows of the private instance: …": the tool met a window of this Responsa version that it does not know. The list names each window's title, type and buttons. Do not retry more than once. Ask the user to run `responsa-mcp.exe doctor` and send its output: its `windows:` line shows the same list.
+- **"weekly text-save quota" / error 430:** see "Responsa's weekly save quota" above. Do not retry; tell the user the date in the message.
 - **"unknown search_id":** only the last 3 searches are kept, and none survive a restart. Search again.
 - `close_windows` cleans up the private instance if things look stuck.
 - **Automatic restart.** If an operation gets stuck (a search that does not finish within `timeout_sec`, a window that does not open), or Responsa shows an internal error or an unknown window, the tool restarts its private instance at once. The error message then ends with "The private Responsa instance was restarted; try again."

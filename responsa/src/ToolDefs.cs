@@ -30,7 +30,7 @@ namespace ResponsaMcp
             return new List<ToolDef> {
                 new ToolDef {
                     Name = "status",
-                    Description = "Start (if needed) the tool's private Responsa instance and report the installation, version, instance and open searches. The instance runs on a hidden desktop; the user's own Responsa is never touched.",
+                    Description = "Start (if needed) the tool's private Responsa instance and report the installation, version, instance, open searches, and Responsa's weekly text-save quota (save_quota, read only). The instance runs on a hidden desktop; the user's own Responsa is never touched.",
                     Schema = Obj(new Dictionary<string, object>()),
                     Run = a => t.Status() },
                 new ToolDef {
@@ -53,12 +53,15 @@ namespace ResponsaMcp
                     Run = a => t.GetResults((int)a["search_id"], (int)a["from"], I(a, "count", 20)) },
                 new ToolDef {
                     Name = "open_text",
-                    Description = "Text of one unit (amud, chapter, siman, teshuva...) by reference, as typed in Responsa's 'כתיבת מקורות', e.g. 'בבלי ברכות כז ב', 'רמבם תפילה ד א', 'שוע אוח רסג', 'משנה ברורה רסג'. Use a source line from search results to read a result in full. Returns Responsa's source title and the text.",
+                    Description = "Text of one unit (amud, chapter, siman, teshuva...) by reference, as typed in Responsa's 'כתיבת מקורות', e.g. 'בבלי ברכות כז ב', 'רמבם תפילה ד א', 'שוע אוח רסג', 'משנה ברורה רסג'. Use a source line from search results to read a result in full. Returns Responsa's source title and the text. "
+                        + "Responsa counts every saved text against a weekly quota per PC; above it Responsa blocks all text saving, the user's own included, for days (IT-933). "
+                        + "So the tool saves only the start of the text, page by page, up to max_chars (`saved`, `truncated`, `save_quota` say what was saved and counted), "
+                        + "and refuses before a save could reach the limit. Prefer search snippets and get_results; open a text only when needed, with a small max_chars.",
                     Schema = Obj(new Dictionary<string, object> {
                         { "reference", Str(120, "Reference in Hebrew, no commas; quotation marks optional (רמבם, שוע).") },
-                        { "max_chars", Int(500, Tools.MaxTextChars, "Maximum characters of text to return (default 20000).") },
+                        { "max_chars", Int(500, Tools.MaxTextChars, "Maximum characters of text to save and return (default " + Tools.DefaultTextChars + "). Responsa counts what is saved against its weekly quota: ask for more only when needed.") },
                         { "timeout_sec", Int(5, 120, "Default 30.") } }, "reference"),
-                    Run = a => t.OpenText((string)a["reference"], I(a, "max_chars", 20000), I(a, "timeout_sec", 30)) },
+                    Run = a => t.OpenText((string)a["reference"], I(a, "max_chars", Tools.DefaultTextChars), I(a, "timeout_sec", 30)) },
                 new ToolDef {
                     Name = "close_windows",
                     Description = "Close all result and text windows in the tool's private Responsa instance (housekeeping; search_ids become invalid).",

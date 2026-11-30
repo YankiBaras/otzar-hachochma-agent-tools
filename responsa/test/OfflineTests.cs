@@ -37,6 +37,8 @@ namespace ResponsaMcp
             SourceTests();     // IT-868
             SaveRaceTests();   // IT-871
             WindowTests();     // IT-892
+            QuotaTests();      // IT-933
+            PageTests();       // IT-933
             Check(Ui.FixBidi("(תלמוד ירושלמי (וילנא") == "תלמוד ירושלמי (וילנא)", "FixBidi visual parenthesis");
             Check(Ui.FixBidi("תלמוד בבלי") == "תלמוד בבלי", "FixBidi plain");
             Check(McpServer.Serialize(new Dictionary<string, object> { { "t", "גמ' <a> & b" } }) == "{\"t\":\"גמ' <a> & b\"}", "Serialize keeps ' < > & plain");
@@ -49,6 +51,139 @@ namespace ResponsaMcp
         {
             return new Ui.SaveState { Here = here, Open = open, OurBox = ourBox, OtherBox = otherBox, FileClosed = closed, Idle = idle, SinceClosed = sinceClosed, SinceBox = sinceBox, Unchanged = unchanged };
         }
+        // ---- IT-933: Responsa's weekly text-save counter, read only
+        static string Ini(string report)
+        {
+            return "[Environment]\r\nSh_private=C:\\x\r\n\r\n[Books]\r\n\r\n[FileSavingParams]\r\n" + (report == null ? "" : "Report=" + report + "\r\n") + "\r\n[Copy]\r\nReport=999999999999\r\n";
+        }
+        static void QuotaTests()
+        {
+            var today = new DateTime(2026, 11, 30);
+            // as measured on Responsa 29 today: one entry, the day's total
+            var q = SaveQuota.Parse(Ini("3011261457,"), today);
+            Check(q.State == "ok" && q.Used == 1457 && q.Limit == 800000 && !q.Blocked && q.Known, "quota: 29's 'Report=3011261457,' is 1,457 today (" + q.State + " " + q.Used + ")");
+            Check(SaveQuota.Parse(Ini("30112633117,"), today).Used == 33117, "quota: a 5-digit amount after the date");
+            // the 7-day window: today and the 6 days before count; the 7th day before does not
+            q = SaveQuota.Parse(Ini("2311261000,2411262000,3011264000,"), today);
+            Check(q.Used == 6000, "quota: 23.11 is out of a 7-day window ending 30.11, 24.11 is in (" + q.Used + ")");
+            Check(SaveQuota.Parse(Ini("0112261000"), today).Used == 1000, "quota: a date after today (changed clock) counts");
+            Check(SaveQuota.Parse(Ini("2811261000,2811262000"), today).Used == 3000, "quota: two entries of one day add up");
+            Check(SaveQuota.Parse(Ini(" 2811261000 , ,2911265"), today).Used == 1005, "quota: spaces and empty entries are ignored");
+            Check(SaveQuota.Parse(Ini("3112251000"), new DateTime(2026, 1, 2)).Used == 1000, "quota: the window crosses a year");
+            // the key only in [FileSavingParams]; none yet
+            q = SaveQuota.Parse(Ini(null), today);
+            Check(q.State == "none" && q.Used == 0 && q.Known && q.CheckSave(SaveQuota.FirstPageEstimate) == null, "quota: no Report= in [FileSavingParams] is 'none' (the [Copy] key is not read)");
+            Check(SaveQuota.Parse("", today).State == "none" && SaveQuota.Parse(null, today).State == "none", "quota: an empty ini is 'none'");
+            // near and the stop-before-limit rule
+            q = SaveQuota.Parse(Ini("251126300000,291126310000"), today);
+            Check(q.State == "near" && q.Warning() != null && q.Warning().Contains("Tell the user"), "quota: 610,000 of 800,000 is 'near' with a warning");
+            Check(q.CheckSave(15000) == null, "quota: a page that fits goes ahead");
+            q = SaveQuota.Parse(Ini("251126400000,301126390000"), today);
+            Check(q.Used == 790000 && q.CheckSave(5000) == null, "quota: 790,000 + 5,000 is under the limit");
+            string why = q.CheckSave(15000);
+            Check(why != null && why.Contains("stopped before") && why.Contains("user's own") && why.Contains("2026-12-02"),
+                "quota: 790,000 + 15,000 would reach it: refused, says the user's own saving and when room returns (" + why + ")");
+            // the block entry
+            q = SaveQuota.Parse(Ini("2511263000,2811265000,991126800000"), today);
+            Check(q.State == "blocked" && q.Blocked && q.BlockEntry && q.Limit == 800000, "quota: 99MMYY800000 with recent saves is 'blocked'");
+            why = q.CheckSave(0);
+            Check(why != null && why.Contains("used up") && why.Contains("2026-12-05") && why.Contains("user's own"), "quota: blocked refuses every save, frees when the newest day (28.11) leaves the window (" + why + ")");
+            Check(q.Report()["frees_on"].ToString() == "2026-12-05" && (bool)q.Report()["blocked"], "quota: status shows blocked and the date");
+            Check(SaveQuota.Parse(Ini("991126750000,2911261000"), today).Limit == 750000, "quota: the block entry's amount is the limit it names");
+            q = SaveQuota.Parse(Ini("0111269000,991026800000"), today);
+            Check(q.State == "ok" && !q.Blocked && q.Note.Contains("block entry"), "quota: an old block entry with no recent saves does not block on a guess");
+            Check(SaveQuota.Parse(Ini("2911269000000"), today).State == "blocked", "quota: a counter already over the limit is 'blocked'");
+            // unknown formats: reported, never blocking, never guessed
+            foreach (var bad in new[] { "abc", "30112", "3013261000", "3202261000", "991326800000", "30-11-26 1000", "3011261000;2911261000" })
+            {
+                var u = SaveQuota.Parse(Ini(bad), today);
+                Check(u.State == "unknown" && !u.Known && u.Used == 0 && u.CheckSave(10000000) == null && u.Note.Contains("not understood"),
+                    "quota: '" + bad + "' is 'unknown' and stops nothing");
+            }
+            Check(SaveQuota.Parse(Ini("abc"), today).Report()["report_value"].ToString() == "abc", "quota: an unknown value is shown as read");
+            // reading the file: read only, shared, missing file
+            string dir = Path.Combine(Path.GetTempPath(), "rmcp-quota-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                Check(SaveQuota.Read(dir).State == "unreadable", "quota: no Responsa.ini is 'unreadable', not an error");
+                string ini = Path.Combine(dir, "Responsa.ini");
+                File.WriteAllText(ini, Ini(today.ToString("ddMMyy") + "1457,"), Encoding.Unicode);   // UTF-16 LE with BOM, as 29 writes it
+                byte[] before = File.ReadAllBytes(ini); var t0 = File.GetLastWriteTimeUtc(ini);
+                using (new FileStream(ini, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))   // Responsa holding it open
+                {
+                    var r = SaveQuota.Read(dir);
+                    Check(r.State == "ok" && r.Used == 1457, "quota: reads the UTF-16 ini while another process has it open for writing (" + r.State + ")");
+                }
+                Check(File.ReadAllBytes(ini).SequenceEqual(before) && File.GetLastWriteTimeUtc(ini) == t0, "quota: Responsa.ini is not changed by reading it");
+            }
+            finally { try { Directory.Delete(dir, true); } catch { } }
+            // error 430
+            Check(SaveQuota.Is430("Responsa did not save: תקלה פנימית מס' 430"), "430: the pilot's message");
+            Check(!SaveQuota.Is430("Responsa did not save: תקלה פנימית מס' 4301") && !SaveQuota.Is430("found 430 results") && !SaveQuota.Is430(null), "430: other numbers and texts are not it");
+            string ex = SaveQuota.Parse(Ini("2911269000,991126800000"), today).Explain430("תקלה פנימית מס' 430");
+            Check(ex.Contains("weekly text-save quota") && ex.Contains("user's own") && ex.Contains("2026-12-06") && ex.Contains("never changes") && ex.Contains("430"),
+                "430: explained with the quota, the user's own saving, and the date (" + ex + ")");
+            Check(SaveQuota.Parse(Ini("x"), today).Explain430("430").Contains("quota is used up"), "430: explained even when the counter is not understood");
+            // the ToolDefs default is small
+            Check(Tools.DefaultTextChars <= 6000, "open_text: the default max_chars is small");
+        }
+
+        /// <summary>A "חלון" save as Responsa 29 writes it: header with the part shown, '=' line, body, closing '*' line.</summary>
+        static string Page(string header, string body) { return header + " \r\n" + new string('=', 40) + " \r\n" + body + "\r\n *   *   *   *   * \r\n"; }
+        static void PageTests()
+        {
+            string p1 = "פתיחה, ובו ג' סעיפים. \r\n\r\nסעיף א \r\nטקסט ראשון של הסעיף הראשון, ארוך למדי. \r\n\r\n\r\n";
+            string p2 = "\r\n\r\nסעיף ב \r\nתחילת סעיף ב, שנמשך לאורך כמה שורות של חלון \r\n";
+            string p3 = "שנמשך לאורך כמה שורות של חלון וממשיך כאן עד סופו. \r\n\r\nסעיף ג \r\nסוף הטקסט. \r\n";
+            string all = "פתיחה, ובו ג' סעיפים.\n\nסעיף א\nטקסט ראשון של הסעיף הראשון, ארוך למדי.\n\nסעיף ב\nתחילת סעיף ב, שנמשך לאורך כמה שורות של חלון וממשיך כאן עד סופו.\n\nסעיף ג\nסוף הטקסט.";
+            string h;
+            Check(SaveParse.PageBody(Page("ספר סימן א הקדמה - סעיף א", p1), out h).StartsWith("פתיחה") && h == "ספר סימן א הקדמה - סעיף א", "pages: header and body of one save");
+            string f, l;
+            // page 2 starts where page 1 ended (as measured maximized); page 3 repeats page 2's partly shown line
+            string m = SaveParse.MergePages(new[] { Page("ספר סימן א הקדמה - סעיף א", p1), Page("ספר סימן א סעיף א - ב", p2), Page("ספר סימן א סעיף ב - ג", p3) }, out f, out l);
+            Check(m == all, "pages: adjacent pages and a repeated partial line join to the whole text (" + m.Replace("\n", " | ") + ")");
+            Check(f == "ספר סימן א הקדמה - סעיף א" && l == "ספר סימן א סעיף ב - ג", "pages: first and last header");
+            // the last page, stopped at the end of the text, repeats a lot
+            string last = "סעיף א \r\nטקסט ראשון של הסעיף הראשון, ארוך למדי. \r\n\r\nסעיף ב \r\nתחילת סעיף ב, שנמשך לאורך כמה שורות של חלון וממשיך כאן עד סופו. \r\n\r\nסעיף ג \r\nסוף הטקסט. \r\n";
+            m = SaveParse.MergePages(new[] { Page("x", p1), Page("x", p2), Page("x", last) }, out f, out l);
+            Check(m == all, "pages: a last page that repeats more than a line is kept once");
+            Check(SaveParse.MergePages(new[] { Page("x", p1) }, out f, out l) == SaveParse.ParseText(Page("x", p1), out h), "pages: one page is the same as ParseText");
+            Check(SaveParse.Overlap("abc def ghi jkl", "jkl mno") == -1, "pages: an overlap shorter than MinOverlap is not trusted");
+            Check(SaveParse.Overlap("aaaa 123456789012", "123456789012 bbb") == 12, "pages: an overlap of MinOverlap is found; the rest starts after it");
+            Check(SaveParse.Overlap("x שורה אחת ארוכה\nשורה", "שורה אחת ארוכה שורה שנייה") == "שורה אחת ארוכה שורה".Length, "pages: a line break and a space are the same in an overlap");
+            Check(SaveParse.Clean("a \r\n\r\n\r\n\r\nb\r\n\r\n") == "a\n\nb", "pages: runs of empty lines are kept as one");
+            // pages or all: measured on 29, שו"ע או"ח רסג maximized: 2,659 chars a page, 29 lines a page, Max 33
+            int pages; long total;
+            string plan = SaveParse.PlanRest(2659, 29, 0, 33, 5000, 1, 10, out pages, out total);
+            Check(plan == "pages" && pages == 1 && total > 5000 && total < 6500, "plan: 5,000 chars of a 5,400-char text: one more page (" + plan + " " + pages + " " + total + ")");
+            plan = SaveParse.PlanRest(2659, 29, 0, 33, 60000, 1, 10, out pages, out total);
+            Check(plan == "pages" && pages == 2, "plan: the whole short text: two more pages still count less than 'all' (" + plan + " " + pages + ")");
+            plan = SaveParse.PlanRest(2659, 29, 0, 30, 60000, 1, 10, out pages, out total);
+            Check(plan == "pages" && pages == 2, "plan: a short text after its first page: pages, never 'all' (" + plan + " " + pages + ")");
+            // review round 1: a long text wanted whole is capped at 10 window pages, never one 'all' after a page
+            plan = SaveParse.PlanRest(2600, 29, 0, 29 * 40, 60000, 1, 10, out pages, out total);
+            Check(plan == "cap" && pages == 9 && total > 60000, "plan: a long text wanted whole: 9 more pages, then the cap of 10 (" + plan + " " + pages + " " + total + ")");
+            plan = SaveParse.PlanRest(2600, 29, 0, 29 * 40, 6000, 1, 10, out pages, out total);
+            Check(plan == "pages" && pages == 2, "plan: 6,000 chars of a long text: two more pages (" + pages + ")");
+            plan = SaveParse.PlanRest(2600, 29, 0, 10, 60000, 1, 10, out pages, out total);
+            Check(plan == "pages" && pages == 1, "plan: a text just over one page, after its first page: one more page (" + total + ")");
+            plan = SaveParse.PlanRest(1000, 29, 0, 100, 60000, 1, 10, out pages, out total);
+            Check(plan == "pages" && pages == 4, "plan: once page 1 is saved, the rest as pages (" + pages + " " + total + ")");
+            bool everAll = false;
+            foreach (int c1 in new[] { 500, 2600, 9000 }) foreach (int mx in new[] { 1, 29, 300, 29 * 400 }) foreach (int want in new[] { 500, 5000, 60000 })
+                if (SaveParse.PlanRest(c1, 29, 0, mx, want, 1, 10, out pages, out total) == "all") everAll = true;
+            Check(!everAll, "plan: never 'all' after a page, for any text or max_chars");
+            // one 'all' only before any save: a short text that max_chars covers, at the measured ~92 chars a line
+            Check(SaveParse.CharsPerLine >= 85 && SaveParse.CharsPerLine <= 95, "all at once: the measured line length (" + SaveParse.CharsPerLine + ")");
+            Check(SaveParse.AllAtOnce(33, 29, 7000), "all at once: the live [101] case: שו\"ע או\"ח רסג (62 lines, 5,184 chars) with max_chars 7,000 is one 'all' (paged it counted 17,019, 'all' 12,283)");
+            Check(SaveParse.AllAtOnce(33, 29, 60000), "all at once: the same text wanted up to 60,000 chars");
+            Check(!SaveParse.AllAtOnce(33, 29, 5000), "all at once: not with the default max_chars (about 5,700 chars estimated)");
+            Check(!SaveParse.AllAtOnce(0, 29, 60000), "all at once: not for a text that fits one window (that window is all of it)");
+            Check(!SaveParse.AllAtOnce(33, -1, 60000), "all at once: not when the page height is unknown");
+            Check(!SaveParse.AllAtOnce(29 * 40, 29, 60000), "all at once: not for a long text (about 109,000 chars estimated)");
+        }
+
         /// <summary>IT-892: recognizing Responsa 33's results-by-database window, its OK button, and its table.</summary>
         static void WindowTests()
         {

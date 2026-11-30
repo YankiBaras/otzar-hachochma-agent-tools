@@ -18,6 +18,8 @@ namespace ResponsaMcp
         public const int MarkRange = 33438, SaveAllMarked = 32837;
         // text window
         public const int TextSaveAll = 32836;
+        // IT-933 (menu read on Responsa 29): קובץ → שמור → "הקטע הנבחר" 32828, "חלון" 32834, "הכל" 32836
+        public const int TextSaveWindow = 32834;
         // search dialog
         public const int AdvancedType = 1209, AdvQuery = 1233, AllDatabases = 1024, RunSearch = 1;
         // "סימון טווח תוצאות"
@@ -633,6 +635,95 @@ namespace ResponsaMcp
             if (Win.Send(MdiClient(pid), Native.WM_MDIGETACTIVE, 0, 0) != window)
                 throw new StuckError("the Responsa text window could not be made active. Windows of the private instance: " + DescribeWindows(pid));
             return SaveVia(pid, Ids.TextSaveAll, path);
+        }
+
+        // ------------------------------------------------------------------ IT-933: saving a text page by page
+        /// <summary>
+        /// IT-933: where the text view of an open_text window is scrolled. Measured on Responsa 29: the view is the MDI
+        /// child's descendant with its own vertical scroll bar; nPos is the first line shown and nMax the last first-line
+        /// it can reach (nPage is 0), so the window shows the end of the text when Pos &gt;= Max. A text that fits has Max 0.
+        /// </summary>
+        public sealed class TextScroll { public IntPtr View; public int Pos, Max; public bool AtEnd { get { return Pos >= Max; } } }
+
+        public static TextScroll ReadScroll(IntPtr view)
+        {
+            if (view == Z || !Native.IsWindow(view)) return null;
+            var si = new Native.SCROLLINFO { cbSize = 28, fMask = 0x17 };   // SIF_ALL
+            if (!Native.GetScrollInfo(view, Native.SB_VERT, ref si)) return null;
+            return new TextScroll { View = view, Pos = si.nPos, Max = si.nMax };
+        }
+
+        /// <summary>IT-933: the text view of a text window (the largest descendant with WS_VSCROLL), or zero.</summary>
+        public static IntPtr TextView(uint pid, IntPtr window)
+        {
+            if (!Owned(pid, window)) throw new WindowGone();
+            IntPtr best = Z; long area = -1;
+            foreach (var k in Win.Kids(window))
+            {
+                if ((Native.GetWindowLong(k, Native.GWL_STYLE) & Native.WS_VSCROLL) == 0 || !Native.IsWindowVisible(k)) continue;
+                var r = Win.Rect(k); long a = (long)(r.Right - r.Left) * (r.Bottom - r.Top);
+                if (a > area) { area = a; best = k; }
+            }
+            return best;
+        }
+
+        /// <summary>
+        /// IT-933: maximizes the text window inside the private instance, so one "חלון" save holds more of the text
+        /// (measured on 29: 2,647 instead of 1,935 chars of the same text). Nothing of it is saved by Responsa: the tool
+        /// never exits its instance normally.
+        /// </summary>
+        public static void MaximizeText(uint pid, IntPtr window)
+        {
+            if (!Owned(pid, window)) throw new WindowGone();
+            Win.Send(MdiClient(pid), Native.WM_MDIMAXIMIZE, window.ToInt64(), 0);
+            Thread.Sleep(500);
+        }
+
+        /// <summary>
+        /// IT-933: saves only the part of the text the window shows ("שמור → חלון"). As SaveText does, only while that
+        /// window is the active one.
+        /// </summary>
+        public static string SaveTextWindow(uint pid, IntPtr window, string path)
+        {
+            Activate(pid, window);
+            if (Win.Send(MdiClient(pid), Native.WM_MDIGETACTIVE, 0, 0) != window)
+                throw new StuckError("the Responsa text window could not be made active. Windows of the private instance: " + DescribeWindows(pid));
+            return SaveVia(pid, Ids.TextSaveWindow, path);
+        }
+
+        /// <summary>
+        /// IT-933: scrolls the text view one page down (nothing is saved) and returns where it is now. Measured on 29:
+        /// a page moves by the lines the window shows, so the next "חלון" save starts where the last one ended (or
+        /// repeats its last, partly shown line); at the end, the view stops at Max and the last save overlaps.
+        /// </summary>
+        public static TextScroll PageDown(uint pid, IntPtr window, IntPtr view)
+        {
+            if (!Owned(pid, window)) throw new WindowGone();
+            var before = ReadScroll(view);
+            if (before == null) return null;
+            Native.PostMessage(view, Native.WM_VSCROLL, (IntPtr)Native.SB_PAGEDOWN, Z);
+            var sw = Stopwatch.StartNew();
+            TextScroll now = before;
+            while (sw.ElapsedMilliseconds < 3000)
+            {
+                Thread.Sleep(150);
+                now = ReadScroll(view);
+                if (now == null || now.Pos != before.Pos) break;
+            }
+            Thread.Sleep(300);   // let it repaint before the next save
+            return ReadScroll(view) ?? now;
+        }
+
+        /// <summary>IT-933: scrolls the text view back to its first line (nothing is saved); returns where it is now.</summary>
+        public static TextScroll ScrollTop(uint pid, IntPtr window, IntPtr view)
+        {
+            if (!Owned(pid, window)) throw new WindowGone();
+            Native.PostMessage(view, Native.WM_VSCROLL, (IntPtr)Native.SB_TOP, Z);
+            var sw = Stopwatch.StartNew();
+            TextScroll now = ReadScroll(view);
+            while (now != null && now.Pos != 0 && sw.ElapsedMilliseconds < 3000) { Thread.Sleep(150); now = ReadScroll(view); }
+            Thread.Sleep(300);
+            return ReadScroll(view) ?? now;
         }
 
         /// <summary>True when no process has the file open (it can be opened with no sharing).</summary>

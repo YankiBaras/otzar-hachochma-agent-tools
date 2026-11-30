@@ -140,6 +140,7 @@ namespace ResponsaMcp
                 r["private_desktop"] = ui.DesktopName;
                 r["environment"] = ResponsaEnv.Get().Report();   // IT-868
                 r["editor_responsa_running"] = inst.EditorInstances();
+                r["save_quota"] = Quota().Report();   // IT-933: read only
                 r["open_searches"] = searches.Select(s => (object)new Dictionary<string, object> { { "search_id", s.Id }, { "query", s.Query }, { "total", s.Total } }).ToList();
                 r["startup"] = inst.StartupLog.ToList();
                 var kept = inst.KeptBackups();
@@ -161,6 +162,7 @@ namespace ResponsaMcp
             r["data_folder"] = ins.DataDir;
             r["responsa_installs"] = ins.Report();   // IT-827
             r["environment"] = ResponsaEnv.Get().Report();   // IT-868: what RESPONSA.exe will be started with
+            r["save_quota"] = SaveQuota.Read(ins.DataDir).Report();   // IT-933: read only, before the instance starts
             return r;
         }
 
@@ -335,6 +337,12 @@ namespace ResponsaMcp
                 items = SaveParse.ParseResults(SaveParse.ReadSaved(saved), out q);
             }
             catch (WindowGone) { searches.Remove(st); throw; }
+            catch (ToolError e)
+            {
+                // IT-933: results saves are not counted, but a version may still refuse them while text saving is blocked
+                if (!SaveQuota.Is430(e.Message)) throw;
+                throw new QuotaError(Quota().Explain430(e.Message));
+            }
             finally { DeleteSaves(path); }
             // IT-793: the save carries each result's real number. Anything but exactly from..to (marks of an earlier
             // save left over, a missing result) is never returned; the instance is restarted, which drops every mark.
@@ -358,29 +366,165 @@ namespace ResponsaMcp
         }
 
         // ------------------------------------------------------------------ open text
+        // IT-933: a text is saved page by page ("חלון"), at most this many pages per call (each save takes seconds)
+        public const int MaxTextPages = 10;
+        public const int DefaultTextChars = 5000;
+        // IT-933: lines a page of the maximized text window, measured by a page down on this server's instance; used
+        // when a text is too short to measure it on (the window keeps its size)
+        int pageLines = -1;
+
+        /// <summary>IT-933: the quota as it is now, read only (Responsa.ini of the install in use).</summary>
+        SaveQuota Quota() { return SaveQuota.Read(inst.Install != null ? inst.Install.DataDir : Install.Find().DataDir); }
+
+        /// <summary>
+        /// IT-933: Responsa counts every text save against a weekly quota (SaveQuota), and the whole text ("הכל") of a
+        /// long source counts many times what an agent usually needs. So the text window is maximized and saved one page
+        /// at a time ("חלון"), paging down between saves, until max_chars is reached, the text ends, or MaxTextPages pages
+        /// were saved (then truncated; the rest is never saved). One "הכל" save is used only when decided before any save:
+        /// a short text that max_chars covers (SaveParse.AllAtOnce), or a view that cannot be paged. After a page has
+        /// been saved, never "הכל" of the same text (review round 1: that counts the page and the whole source).
+        /// Before every save the counter is read: a save that could reach the limit is not made. What each save added is
+        /// measured (counter before and after), never assumed.
+        /// </summary>
         public object OpenText(string reference, int maxChars, int timeoutSec)
         {
             return Op(delegate ()
             {
+                var q0 = Quota();
+                string stop = q0.CheckSave(SaveQuota.FirstPageEstimate);
+                if (stop != null) throw new QuotaError(stop);
+
                 int pid = (int)inst.Pid;
                 var t = ui.Run(delegate () { return Ui.OpenReference((uint)pid, reference, timeoutSec); }, (timeoutSec + 30) * 1000);
-                string path = TempFile();
-                string text, title;
+                var paths = new List<string>();
+                var pages = new List<string>();
+                string text = null, title = null, firstHeader = null, lastHeader = null, how, stopped = null;
+                bool complete = false, capped = false; long estimatedTotal = -1; long added = 0; bool addedKnown = q0.Known;
+                long lastDelta = -1; int chars1 = 0;
+                SaveQuota qNow = q0;
+                // one save of `command` (window or all), guarded by the counter and measured by it
+                Func<int, long, string> save = (command, estimate) =>
+                {
+                    var before = Quota();
+                    string why = before.CheckSave(estimate);
+                    if (why != null) throw new QuotaError(why);
+                    string path = TempFile(); paths.Add(path);
+                    string saved;
+                    try
+                    {
+                        saved = ui.Run(delegate ()
+                        {
+                            return command == Ids.TextSaveAll ? Ui.SaveText((uint)pid, t.Window, path) : Ui.SaveTextWindow((uint)pid, t.Window, path);
+                        }, 150000);
+                    }
+                    catch (ToolError e)
+                    {
+                        if (!SaveQuota.Is430(e.Message)) throw;
+                        throw new QuotaError(Quota().Explain430(e.Message));
+                    }
+                    string content = SaveParse.ReadSaved(saved);
+                    qNow = Quota();
+                    long delta = before.Known && qNow.Known && qNow.Today == before.Today ? qNow.Used - before.Used : -1;
+                    if (delta < 0) addedKnown = false; else { added += delta; lastDelta = delta; }
+                    return content;
+                };
                 try
                 {
-                    string saved = ui.Run(delegate () { return Ui.SaveText((uint)pid, t.Window, path); }, 150000);
-                    text = SaveParse.ParseText(SaveParse.ReadSaved(saved), out title);
+                    Ui.TextScroll sc = ui.Run(delegate ()
+                    {
+                        Ui.MaximizeText((uint)pid, t.Window);
+                        return Ui.ReadScroll(Ui.TextView((uint)pid, t.Window));
+                    }, 15000);
+                    // how many lines a page is, before anything is saved: one page down and back (scrolling saves nothing)
+                    int probeLines = -1;
+                    if (sc != null && !sc.AtEnd)
+                    {
+                        var start = sc;
+                        var down = ui.Run(delegate () { return Ui.PageDown((uint)pid, t.Window, start.View); }, 15000);
+                        if (down != null && down.Pos > start.Pos && !down.AtEnd) pageLines = probeLines = down.Pos - start.Pos;
+                        // a text of under two pages stops the page down at its end: the page height measured before
+                        else if (down != null && down.AtEnd && pageLines >= down.Pos - start.Pos) probeLines = pageLines;
+                        sc = ui.Run(delegate () { return Ui.ScrollTop((uint)pid, t.Window, start.View); }, 15000);
+                        if (sc != null && sc.Pos != start.Pos) sc = null;   // not back at the start: never save a middle part as the start
+                    }
+                    if (sc == null || (probeLines > 0 && SaveParse.AllAtOnce(sc.Max, probeLines, maxChars)))
+                    {
+                        // decided before any save (review round 1): the whole text, either a short one that max_chars covers
+                        // (one "הכל" counts less than its pages), or a view that could not be paged (another version; as
+                        // before IT-933; its estimate is a guess and can be low: then Responsa's 430, explained, is the backstop)
+                        bool shortText = sc != null;
+                        long allEst = shortText ? Math.Max(SaveQuota.FirstPageEstimate, (long)(sc.Max + probeLines) * SaveParse.CharsPerLine * 4) : SaveQuota.FirstPageEstimate * 4;
+                        text = SaveParse.ParseText(save(Ids.TextSaveAll, allEst), out title);
+                        how = shortText ? "all (a short text that max_chars covers: one save counts least)" : "all (this Responsa's text view could not be paged)";
+                        complete = true;
+                    }
+                    else
+                    {
+                        how = "window";
+                        while (true)
+                        {
+                            long est = lastDelta > 0 ? Math.Max(3000, lastDelta * 3 / 2) : SaveQuota.FirstPageEstimate;
+                            try { pages.Add(save(Ids.TextSaveWindow, est)); }
+                            catch (QuotaError e) { if (pages.Count == 0) throw; stopped = e.Message; break; }
+                            if (pages.Count == 1) { string h; chars1 = SaveParse.PageBody(pages[0], out h).Length; }
+                            text = SaveParse.MergePages(pages, out firstHeader, out lastHeader);
+                            if (sc.AtEnd) { complete = true; break; }
+                            if (text.Length >= maxChars) break;
+                            var prev = sc;
+                            sc = ui.Run(delegate () { return Ui.PageDown((uint)pid, t.Window, prev.View); }, 15000);
+                            if (sc == null || sc.Pos <= prev.Pos) { complete = sc != null; break; }
+                            if (pages.Count == 1 && !sc.AtEnd)
+                            {
+                                // the first page down tells how many lines a page is: the size of the text, and whether the
+                                // page cap stops the call first. Never "הכל" after a page (review round 1).
+                                int more;
+                                if (SaveParse.PlanRest(chars1, sc.Pos - prev.Pos, prev.Pos, sc.Max, maxChars, 1, MaxTextPages, out more, out estimatedTotal) == "cap") capped = true;
+                                pageLines = sc.Pos - prev.Pos;
+                            }
+                            if (pages.Count >= MaxTextPages) { capped = true; break; }
+                        }
+                        if (pages.Count > 0)
+                        {
+                            title = firstHeader;
+                            how = "window, " + pages.Count + (pages.Count == 1 ? " page" : " pages");
+                        }
+                    }
                 }
                 finally
                 {
-                    DeleteSaves(path);
+                    foreach (var p in paths) DeleteSaves(p);
                     ui.Run(delegate () { Ui.CloseWindow((uint)pid, t.Window); return 0; }, 15000);
                 }
                 var r = new Dictionary<string, object>();
                 r["reference"] = reference;
                 foreach (var kv in SourceFields(t.Title, title, t.Chosen, t.Candidates, t.Names)) r[kv.Key] = kv.Value;
-                if (text.Length > maxChars) { r["text"] = text.Substring(0, maxChars); r["truncated"] = true; r["chars_total"] = text.Length; }
-                else r["text"] = text;
+                bool cut = text.Length > maxChars;
+                r["text"] = cut ? text.Substring(0, maxChars) : text;
+                r["saved"] = how;
+                if (pages.Count > 0 && firstHeader != null)
+                    r["saved_part"] = firstHeader == lastHeader || lastHeader == null ? firstHeader : firstHeader + " … " + lastHeader;
+                if (cut || !complete)
+                {
+                    r["truncated"] = true;
+                    if (complete) r["chars_total"] = text.Length;
+                    else if (estimatedTotal > 0) r["chars_total_estimate"] = estimatedTotal;
+                    r["more"] = complete
+                        ? "the text is longer than max_chars"
+                        : capped && text.Length < maxChars
+                            ? "only the first " + MaxTextPages + " pages of this long text were saved (" + text.Length + " chars), the most one call saves; the rest was not saved. Responsa counts every saved text against a weekly quota: quote from what is here, or search for the part you need."
+                            : "only the start of the text was saved (" + text.Length + " chars). Responsa counts every saved text against a weekly quota, so ask for more (a larger max_chars) only if it is needed.";
+                }
+                else r["chars_total"] = text.Length;
+                if (stopped != null) r["quota_stop"] = stopped;
+                if (qNow.Known && qNow.State != "none" || addedKnown)
+                {
+                    var qr = new Dictionary<string, object>();
+                    if (addedKnown) qr["added_by_this_call"] = added;
+                    if (qNow.Known) { qr["used_last_7_days"] = qNow.Used; qr["limit"] = qNow.Limit; }
+                    r["save_quota"] = qr;
+                }
+                string warn = qNow.Warning();
+                if (warn != null) r["quota_warning"] = warn;
                 return (object)r;
             });
         }
