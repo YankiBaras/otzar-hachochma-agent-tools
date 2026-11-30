@@ -1276,7 +1276,7 @@ test("IT-876 submit: no book_ids -> doFreeSearch(q, []) (Otzar's whole-library l
   const r = runSubmit(p, "שבת", null);
   assert.equal(r.ok, true);
   assert.deepEqual(p.calls.map((c) => c.args), [["שבת", []]]);
-  assert.deepEqual(r.ui, { type: 6, books: { count: 3 }, name: "משנה ברורה", enum: EN });
+  assert.deepEqual(r.ui, { type: 6, books: { count: 3 }, name: "משנה ברורה", enum: EN, count: 3 });
   assert.equal(p.store.searchInType, 6);
   assert.deepEqual(p.store.searchInBooks, [5, 6, 7]);
   // A saved list chosen in the combo stores an object {id, <listType>: true}, not an array.
@@ -1361,4 +1361,129 @@ test("IT-876 doSearch never types into Otzar's search box (that would use the sc
   assert.ok(body.length > 100);
   assert.doesNotMatch(body, /Input\.insertText|dispatchKeyEvent|focus\(\)/);
   assert.match(body, /SEARCH_SUBMIT_PAGE_FN/);
+});
+
+// ---- IT-888: library_books is the whole library, never the scope or list selected in Otzar ----
+test("IT-888 libraryBooksReport: a plausible number passes; one smaller than a whole-library search's books is null with a note", () => {
+  assert.deepEqual(m.libraryBooksReport(119893, 114138), { library_books: 119893 });
+  assert.deepEqual(m.libraryBooksReport(119893, null), { library_books: 119893 });
+  // Chananel (disk 21): 45 = his selected group; the search found 114,138 books.
+  const bad = m.libraryBooksReport(45, 114138);
+  assert.equal(bad.library_books, null);
+  assert.match(bad.library_books_note, /45 books, fewer than the 114138/);
+  // Yoskovitz (disk 24): 7.
+  assert.equal(m.libraryBooksReport(7, 147209).library_books, null);
+  for (const v of [null, undefined, 0, -1, 1.5, "120000"]) {
+    const r = m.libraryBooksReport(v, 10);
+    assert.equal(r.library_books, null);
+    assert.match(r.library_books_note, /could not be read/);
+  }
+});
+
+test("IT-888 scope report: otzar_selected_scope.count is the selection's size, null (never 0) when it is not known", () => {
+  // A book group keeps its books outside searchInBooks: [] read as count 0 before IT-888.
+  const grp = m.searchScopeReport(RES, null, { ok: true, ui: { type: 9, books: { count: 0 }, name: "קבוצה", enum: EN } }, { type: 9, books: { count: 0 } });
+  assert.equal(grp.otzar_selected_scope.kind, "group");
+  assert.equal(grp.otzar_selected_scope.count, null);
+  // A saved list (object) has no count in searchInBooks.
+  const lst = m.searchScopeReport(RES, null, { ok: true, ui: { type: 8, books: { list_id: 44 }, enum: EN } }, { type: 8, books: { list_id: 44 } });
+  assert.equal(lst.otzar_selected_scope.count, null);
+  assert.equal(lst.otzar_selected_scope.list_id, 44);
+  // A count read from the group itself wins.
+  const known = m.searchScopeReport(RES, null, { ok: true, ui: { type: 9, books: { count: 0 }, count: 45, enum: EN } }, { type: 9, books: { count: 0 } });
+  assert.equal(known.otzar_selected_scope.count, 45);
+  // Browse folder / selected books: the id array's length, as before.
+  const sel = m.searchScopeReport(RES, null, { ok: true, ui: { type: 3, books: { count: 3 }, enum: EN } }, { type: 3, books: { count: 3 } });
+  assert.equal(sel.otzar_selected_scope.count, 3);
+});
+
+test("IT-888 withLibraryBooks: a whole-library search sets the bar; a later book_ids search and status are checked against it", () => {
+  const saved = m.state.wholeLibraryBooksWithResults;
+  try {
+    m.state.wholeLibraryBooksWithResults = null;
+    const whole = m.withLibraryBooks({ ...RES, books_with_results: 114138, library_books: 45 }, true);
+    assert.equal(whole.library_books, null);
+    assert.match(whole.library_books_note, /fewer than the 114138/);
+    assert.equal(m.state.wholeLibraryBooksWithResults, 114138);
+    // A book_ids search finds few books; it never lowers the bar.
+    const scoped = m.withLibraryBooks({ ...RES, books_with_results: 3, library_books: 45 }, false);
+    assert.equal(scoped.library_books, null);
+    assert.equal(m.state.wholeLibraryBooksWithResults, 114138);
+    const ok = m.withLibraryBooks({ ...RES, books_with_results: 3, library_books: 119893 }, false);
+    assert.equal(ok.library_books, 119893);
+    assert.equal("library_books_note" in ok, false);
+    // scope.count follows the checked number.
+    assert.deepEqual(m.searchScopeReport(whole, null, null, null).scope, { kind: "library", count: null });
+  } finally { m.state.wholeLibraryBooksWithResults = saved; }
+});
+
+test("IT-888 the library size is never read from bookList/getBooksCount (it counts the list filtered by the user's selection)", () => {
+  const src = require("node:fs").readFileSync(require.resolve("../src/otzar-mcp.cjs"), "utf8");
+  const code = src.split("\n").filter((l) => !/^\s*\/\//.test(l)).join("\n");
+  assert.doesNotMatch(code, /getters\[['"]bookList\/getBooksCount['"]\]/);
+  assert.equal((code.match(/library_books: __libraryBooks\(\)|libraryBooks: __libraryBooks\(\)/g) || []).length, 2);
+});
+
+// A fake Otzar page for IT-888: the book-list store (the full list and the panel's current list)
+// and the search panel's scope selection.
+function fakeLibraryPage({ all = 102604, listType = "ALL", textSearch = "", currentListLength = 102604, noAllGetter = false,
+  searchInType = 1, searchInBooks = [], checkedBl = [], checkedFs = [] } = {}) {
+  const getters = {
+    "bookList/getCurrentListType": listType,
+    "bookList/getCheckedBooks": checkedBl,
+    get "bookList/getBooksCount"() { throw new Error("must not be read"); },
+  };
+  if (!noAllGetter) getters["bookList/getAllBooksSorted"] = new Array(all).fill(0).map((_, i) => ({ id: i + 1 }));
+  const bookList = { textSearch, currentListLength };
+  const store = { searchInType, searchInBooks, savedListName: "", getCheckedBooks: checkedFs, setBooksToSearchIn() { throw new Error("must not change the selection"); } };
+  const fs = { enumSearchInType: EN, searchType: "classic" };
+  const comp = { freeSearchBookListStore: store, doFreeSearch: () => Promise.resolve() };
+  const input = { id: "fs_input_0.1", __vue__: comp, parentElement: null };
+  const root = { $store: { state: { freeSearch: fs, bookList }, getters } };
+  return { querySelector: (q) => (q === "#app" ? { __vue__: root } : null), querySelectorAll: () => [input] };
+}
+function onPage(doc, body) {
+  globalThis.document = doc;
+  try { return (0, eval)(`(() => { ${m.PAGE_HELPERS} ${body} })()`); } finally { delete globalThis.document; }
+}
+
+test("IT-888 page: the library size is the full book list, whatever list the book-list panel shows", () => {
+  assert.equal(onPage(fakeLibraryPage(), "return __libraryBooks();"), 102604);
+  // The panel shows a 45-book group (Chananel): the full list is still the library.
+  assert.equal(onPage(fakeLibraryPage({ listType: "SAVED_LIST", currentListLength: 45 }), "return __libraryBooks();"), 102604);
+  // No full-list getter: the panel's count only while it shows the whole library unfiltered.
+  assert.equal(onPage(fakeLibraryPage({ noAllGetter: true }), "return __libraryBooks();"), 102604);
+  assert.equal(onPage(fakeLibraryPage({ noAllGetter: true, listType: "SYSTEM_LIST", currentListLength: 7 }), "return __libraryBooks();"), null);
+  assert.equal(onPage(fakeLibraryPage({ noAllGetter: true, textSearch: "רמב", currentListLength: 300 }), "return __libraryBooks();"), null);
+  assert.equal(onPage(fakeLibraryPage({ all: 0, noAllGetter: false, listType: "SYSTEM_LIST" }), "return __libraryBooks();"), null);
+});
+
+test("IT-888 page: the selected scope's size per kind, as Otzar's getBooksToSearchIn builds it; null when unknown", () => {
+  const count = (o) => {
+    globalThis.document = fakeLibraryPage(o);
+    try { return (0, eval)(`(${m.SEARCH_SUBMIT_PAGE_FN})`)("שבת", null).ui.count; } finally { delete globalThis.document; }
+  };
+  assert.equal(count({ searchInType: 2, listType: "SAVED_LIST", currentListLength: 45 }), 45, "current list = the panel's list");
+  assert.equal(count({ searchInType: 3, checkedBl: [5, 6], checkedFs: [6, 7] }), 3, "selected = union of both checked sets");
+  assert.equal(count({ searchInType: 6, searchInBooks: [1, 2, 3, 4] }), 4, "browse folder");
+  assert.equal(count({ searchInType: 6, searchInBooks: [0] }), 0, "[0] is Otzar's empty-list marker");
+  assert.equal(count({ searchInType: 9, searchInBooks: [10, 11] }), 2, "group stored as ids");
+  assert.equal(count({ searchInType: 9, searchInBooks: { id: 44, system: true } }), null, "group stored as a list reference");
+  assert.equal(count({ searchInType: 4, searchInBooks: { meforesh: true, id: 3 } }), null);
+  assert.equal(count({ searchInType: 1 }), null);
+  // The 0 of an empty browse list becomes null in the report, never 0.
+  const r = m.searchScopeReport(RES, null, { ok: true, ui: { type: 6, books: { count: 1 }, count: 0, enum: EN } }, { type: 6, books: { count: 1 } });
+  assert.equal(r.otzar_selected_scope.count, null);
+});
+
+test("IT-888 doctor: book-count numbers of the book-list store only, numbers and the list type, no book data", () => {
+  const doc = fakeLibraryPage({ listType: "SAVED_LIST" });
+  const root = doc.querySelector("#app").__vue__;
+  const g = root.$store.getters;
+  delete g["bookList/getBooksCount"];
+  g["bookList/getBooksCount"] = 45; g["books/getLengthOfActiveStoreBooks"] = 161408; g["mefShas/getSelectedBookNumber"] = 9;
+  g["bookList/getCurrentList"] = [{ id: 1, name: "x" }];
+  const r = onPage(doc, "return __bookCountSources();");
+  assert.deepEqual(r, { "bookList/getBooksCount": 45, "books/getLengthOfActiveStoreBooks": 161408,
+    "bookList/getAllBooksSorted (length)": 102604, "bookList/getCurrentList (length)": 1, "bookList/getCurrentListType": "SAVED_LIST" });
 });

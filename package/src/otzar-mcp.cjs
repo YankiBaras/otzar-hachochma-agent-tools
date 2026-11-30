@@ -374,7 +374,8 @@ function cmdPorts(procs) {
 // noAnswer: the last automatic start has not answered on its debugging port yet. It is cleared by
 // any successful connection (also to an Otzar the user opened from the shortcut).
 const state = { port: null, install: null, launchedByUs: false, starts: [], noAnswer: false, lastStartPort: null,
-  warnings: new Set(), checked: false, coverage: null };
+  warnings: new Set(), checked: false, coverage: null,
+  wholeLibraryBooksWithResults: null }; // IT-888: the most books any whole-library search found
 
 const MSG_ALREADY_OPEN =
   "Otzar HaChochma is open without the agent connection (it was opened in the usual way, so no debugging port). " +
@@ -592,6 +593,21 @@ const serial = (fn) => { const r = chain.then(fn, fn); chain = r.catch(() => {})
 // --- page-side helpers (strings evaluated inside Otzar) ---
 // Locates the Vue 2 root store and the free-search component without relying on UI text:
 // the content-search input has an id that starts with "fs_input_".
+// IT-888: the whole library's size (disk 19, checked live). bookList/getBooksCount is the length
+// of the list open in Otzar's book-list panel (state.currentListLength), so it follows the group or
+// list the user opened there. bookList/getAllBooksSorted is the full sorted book list; its getter
+// reads only the sort setting, and every book a whole-library search returns is in it (disk 19:
+// 102,604 books; "שבת" found 94,794, all of them in that list). Fallback for an Otzar without that
+// getter: the panel's own count, but only while the panel shows the whole library (list "ALL",
+// no filter text). Otherwise null; libraryBooksReport() then says so.
+const LIBRARY_BOOKS_SRC = `
+    let all = null; try { all = st.getters['bookList/getAllBooksSorted']; } catch {}
+    if (Array.isArray(all) && all.length) return all.length;
+    let type = null; try { type = st.getters['bookList/getCurrentListType']; } catch {}
+    const bl = st.state.bookList || {};
+    if (type === 'ALL' && !String(bl.textSearch || '').trim() && typeof bl.currentListLength === 'number') return bl.currentListLength;
+    return null;`;
+
 const PAGE_HELPERS = `
   const __root = () => { const a = document.querySelector('#app'); return a && a.__vue__; };
   const __fsInputs = () => [...document.querySelectorAll('input[id^="fs_input_"]')];
@@ -602,6 +618,36 @@ const PAGE_HELPERS = `
   const __scopeBooks = (f) => { const b = f && f.searchInBooks;
     if (Array.isArray(b)) return { count: b.length };
     if (b && typeof b === 'object') return { list_id: b.id ?? null };
+    return null; };
+  // IT-888: the whole library's size, from a source that does not follow the scope or list the
+  // user selected in Otzar (bookList/getBooksCount counts the filtered book list). Read only.
+  const __libraryBooks = () => { const r = __root(); const st = r && r.$store; if (!st) return null;
+    ${LIBRARY_BOOKS_SRC} };
+  // IT-888 "doctor": every numeric book-count getter of the store, numbers only, so a pilot's
+  // output shows which source is right on another disk version.
+  const __bookCountSources = () => { const r = __root(); const st = r && r.$store; if (!st) return null;
+    const out = {};
+    for (const k of Object.keys(st.getters)) { if (!/^(bookList|books)[/]/.test(k) || !/count|length/i.test(k)) continue;
+      let v; try { v = st.getters[k]; } catch { continue; }
+      if (typeof v === 'number') out[k] = v; }
+    for (const k of ['bookList/getAllBooksSorted', 'bookList/getCurrentList']) {
+      let v; try { v = st.getters[k]; } catch { continue; }
+      if (Array.isArray(v)) out[k + ' (length)'] = v.length; }
+    try { out['bookList/getCurrentListType'] = String(st.getters['bookList/getCurrentListType']).slice(0, 40); } catch {}
+    return out; };
+  // IT-888: the number of books in the user's scope selection, by kind, as Otzar's own
+  // getBooksToSearchIn() builds it; null when it cannot be known without a request (a saved list or
+  // system group chosen in the combo is stored as {id, <listType>: true}; meforesh, tsiyunim, mefo).
+  // A browse folder or list that has no books is stored as [0].
+  const __scopeCount = (f, st, en) => { if (!f || !st) return null; const t = f.searchInType; const e = en || {};
+    const ids = (b) => (Array.isArray(b) ? b.filter((x) => x).length : null);
+    try {
+      if (t === e.selected) { const s = new Set();
+        for (const x of [].concat(st.getters['bookList/getCheckedBooks'] || [], f.getCheckedBooks || [])) s.add(x && typeof x === 'object' ? x.id : x);
+        return s.size; }
+      if (t === e.currentList) { const n = st.state.bookList && st.state.bookList.currentListLength; return typeof n === 'number' ? n : null; }
+      if (t === e.browse || (typeof e.custom === 'number' && t >= e.custom)) return ids(f.searchInBooks);
+    } catch {}
     return null; };
   const __scopeName = (f) => { const n = f && (f.savedListName || f.currentFsSavedList); return typeof n === 'string' && n ? n.slice(0, 200) : null; };
   const __webpackReq = () => {
@@ -782,7 +828,7 @@ async function probe(s) {
     return {
       otzarVer: lic.otzarVer ?? null, updatesVer: lic.updatesVer ?? null,
       network: lic.Network ?? null,
-      libraryBooks: st ? st.getters['bookList/getBooksCount'] ?? null : null,
+      libraryBooks: __libraryBooks(),
       caps: { api: !!globalThis.AXIOS_OFFLINE, store: !!st, searchInput: __fsInputs().length > 0,
               searchStore: !!__fsStore(), pageCanvas: !!document.querySelector('canvas.img-canvas'), webpack },
     }; })()`);
@@ -803,6 +849,36 @@ async function versionCheckOnce() {
   } catch (e) { log("version check failed:", e.message); }
 }
 
+// IT-888: library_books of a search result, checked against the books a whole-library search
+// found (this one when it is one, else the most seen in this process).
+function withLibraryBooks(res, wholeLibrary) {
+  const out = { ...res };
+  if (wholeLibrary && Number.isInteger(out.books_with_results)) {
+    state.wholeLibraryBooksWithResults = Math.max(state.wholeLibraryBooksWithResults || 0, out.books_with_results);
+  }
+  const lb = libraryBooksReport(out.library_books, state.wholeLibraryBooksWithResults);
+  out.library_books = lb.library_books;
+  if (lb.library_books_note) out.library_books_note = lb.library_books_note;
+  return out;
+}
+
+// IT-888: the size of the whole library, never of the scope or list selected in Otzar. Pure, so it
+// is tested offline.
+//  count:            the number read from the unfiltered source (LIBRARY_BOOKS_EXPR), or null
+//  booksWithResults: books_with_results of a whole-library search (this one, or the largest seen
+//                    in this process), or null
+// A library cannot have fewer books than a whole-library search found books with results, so such
+// a number is reported as null with a note, never as the library size.
+function libraryBooksReport(count, booksWithResults) {
+  const n = Number.isInteger(count) && count > 0 ? count : null;
+  if (n == null) return { library_books: null, library_books_note: "The library size could not be read from Otzar on this PC." };
+  if (Number.isInteger(booksWithResults) && booksWithResults > n) {
+    return { library_books: null,
+      library_books_note: `Otzar reported ${n} books, fewer than the ${booksWithResults} books a whole-library search found, so that number is not the library size and is not shown.` };
+  }
+  return { library_books: n };
+}
+
 async function coverageCheck() {
   const r = await doSearch(COVERAGE_QUERY, 0, 180);
   const ratio = r.library_books ? r.books_with_results / r.library_books : null;
@@ -811,6 +887,7 @@ async function coverageCheck() {
     control_query: COVERAGE_QUERY, books_with_results: r.books_with_results, total_results: r.total_results,
     library_books: r.library_books, ratio: ratio == null ? null : Math.round(ratio * 1000) / 1000, ok,
   };
+  if (r.library_books_note) state.coverage.library_books_note = r.library_books_note;
   if (!ok) {
     state.coverage.warning =
       // IT-876: the control search always runs on the whole library, whatever scope is selected
@@ -850,7 +927,7 @@ async function doSearch(query, limit, timeoutSec, bookIds = null) {
                    year: b.fromyear || undefined, results: b.fs ? b.fs.results : undefined };
         });
         st.results = { query: f.getFinalTextSearch, total_results: f.totalResults, books_with_results: f.currentListLength,
-                       library_books: r.$store.getters['bookList/getBooksCount'] ?? null, sort: f.sortBy, books };
+                       library_books: __libraryBooks(), sort: f.sortBy, books };
         const scope = ${JSON.stringify(ids)};
         if (scope) { const set = new Set(scope); st.results.outside_scope = list.filter((b) => !set.has(b.id)).length; }
         return st; })()`),
@@ -866,7 +943,7 @@ async function doSearch(query, limit, timeoutSec, bookIds = null) {
     };
     const st = await runSearch(io, q, timeoutSec * 1000);
     const after = await s.evaluate(`(() => { ${PAGE_HELPERS} const f = __fsStore(); return f ? { type: f.searchInType ?? null, books: __scopeBooks(f) } : null; })()`).catch(() => null);
-    return searchScopeReport(st.results, ids, sub, after);
+    return searchScopeReport(withLibraryBooks(st.results, !ids), ids, sub, after);
   });
 }
 
@@ -880,7 +957,8 @@ const SEARCH_SUBMIT_PAGE_FN = `(q, ids) => { ${PAGE_HELPERS}
   const c = __fsComp(); const r = __root();
   if (!c || typeof c.doFreeSearch !== 'function' || !r || !r.$store.state.freeSearch) return { ok: false };
   const fs = r.$store.state.freeSearch; const f = c.freeSearchBookListStore;
-  const out = { ok: true, ui: { type: f.searchInType ?? null, books: __scopeBooks(f), name: __scopeName(f), enum: fs.enumSearchInType || null },
+  const out = { ok: true, ui: { type: f.searchInType ?? null, books: __scopeBooks(f), name: __scopeName(f), enum: fs.enumSearchInType || null,
+                              count: __scopeCount(f, r.$store, fs.enumSearchInType) },
                 search_type_was: fs.searchType ?? null };
   if (fs.searchType !== 'classic') fs.searchType = 'classic';
   c.doFreeSearch(q, ids ? ids : []);
@@ -918,6 +996,12 @@ function searchScopeReport(res, ids, sub, after) {
     const same = !!after && after.type === ui.type && JSON.stringify(after.books ?? null) === JSON.stringify(ui.books ?? null);
     if (kind !== "library") {
       const sel = { kind, ...(ui.name ? { name: ui.name } : {}), ...(ui.books || {}) };
+      // IT-888: the size the page worked out for this kind of selection (__scopeCount); without it,
+      // the length of searchInBooks. 0 or no number means "not known" (Otzar fills the books of a
+      // checked-books or current-list scope only when a search starts; [0] marks an empty list):
+      // null, never 0.
+      const n = ui.count !== undefined ? ui.count : sel.count;
+      sel.count = Number.isInteger(n) && n > 0 ? n : null;
       sel.left_unchanged = same;
       sel.note = "The user chose this scope in Otzar's own search panel. This tool did not use it and did not change it: " +
         (ids ? "this search ran only in book_ids." : "this search covered the whole library.") +
@@ -1644,6 +1728,22 @@ async function toolGoToReference(args) {
   });
 }
 
+// "otzar-mcp.exe doctor" (IT-888): the library size from every candidate source and the scope the
+// user selected in Otzar, numbers only (no book text, no names of books), so a pilot's output shows
+// which source is right on another disk version. Read only.
+async function librarySizeCheck() {
+  return withSession((s) => s.evaluate(`(() => { ${PAGE_HELPERS}
+    const f = __fsStore(); const fs = __root() && __root().$store.state.freeSearch;
+    return { library_books_source: __libraryBooks(), book_count_getters: __bookCountSources(),
+      selected_scope: f ? { type: f.searchInType ?? null, books: __scopeBooks(f), enum: (fs && fs.enumSearchInType) || null,
+                            count: __scopeCount(f, __root().$store, fs && fs.enumSearchInType) } : null }; })()`))
+    .then((r) => {
+      if (!r || !r.selected_scope) return r;
+      const sc = r.selected_scope;
+      return { ...r, selected_scope: { kind: uiScopeKind(sc.type, sc.enum), type: sc.type, ...(sc.books || {}), count: sc.count ?? null } };
+    });
+}
+
 async function toolStatus(args) {
   const port = await ensureOtzar();
   await waitReady(30_000);
@@ -1654,10 +1754,14 @@ async function toolStatus(args) {
     connected: true, cdp: `${CDP_HOST}:${port}`, started_by_this_tool: state.launchedByUs,
     install: state.install ? state.install.exe : (otzarProcesses()[0]?.exe || null),
     electron: p.electron, otzar_disk_version: p.otzarVer, otzar_update_version: p.updatesVer,
-    library_books: p.libraryBooks, capabilities: p.caps, tested_with: p.tested_with,
+    ...libraryBooksReport(p.libraryBooks, state.wholeLibraryBooksWithResults),
+    capabilities: p.caps, tested_with: p.tested_with,
   };
   if (args.coverage_check) out.coverage = await coverageCheck();
   else if (state.coverage) out.coverage = state.coverage;
+  // IT-888: checked again after the control search, which may have found more books.
+  delete out.library_books_note;
+  Object.assign(out, libraryBooksReport(p.libraryBooks, state.wholeLibraryBooksWithResults));
   return out;
 }
 
@@ -1986,6 +2090,7 @@ async function cli() {
         ? { cdp: `${CDP_HOST}:${await ensureOtzar()}`, started_by_this_tool: state.launchedByUs }
         : await toolStatus({ coverage_check: process.argv.includes("--coverage") });
       if (cmd === "doctor") r.disk = await deps.diskState(state.install || { exe: r.install });
+      if (cmd === "doctor") r.library_size_check = await librarySizeCheck().catch((e) => ({ failed: e.message }));
       if (cmd === "doctor" && bi > 0) r.index_check = await indexCheck(int(process.argv[bi + 1], "--book", 1));
       const fi = process.argv.indexOf("--find-book");
       if (cmd === "doctor" && fi > 0) r.find_book_check = await findBookCheck(process.argv[fi + 1]);
@@ -2002,6 +2107,6 @@ async function cli() {
 }
 
 if (isSea || require.main === module) cli();
-module.exports = { validateArgs, runSearch, SEARCH_SUBMIT_PAGE_FN, searchScopeReport, uiScopeKind,checkedPath, ROUTES_GET, ROUTE_POST_OCR, ROUTE_GET_DATA, findInstall,
+module.exports = { validateArgs, runSearch, SEARCH_SUBMIT_PAGE_FN, searchScopeReport, uiScopeKind, libraryBooksReport, withLibraryBooks, PAGE_HELPERS, checkedPath, ROUTES_GET, ROUTE_POST_OCR, ROUTE_GET_DATA, findInstall,
   findReference, listReferences, refVariants, normTitle, groupOffsets, pageSegments, planHitWindow, hitText, cmdPorts,
   shortcutPopupText, MSG_STILL_LOADING, MSG_NO_DISK, STUCK_AFTER_MS, notAnsweringError, otzarDiskState, otzarLocalDir, DISK_MARKERS, DISK_PROBE_MS, scanDrives, probeDrive, BOOK_DATA_PAGE_FN, bookDataError, FIND_BOOK_PAGE_FN, findBookError, bundleFrame, findBooksOnce, POPUP_TIMEOUT_MS, BOOK_PREFIX_RE, startLockName, tryLock, otzarProcesses, cdpVersion, ensureOtzar, deps, state, TOOLS, callTool, errorText, makeShortcut, launchFromShortcut, SHORTCUT_NAME, SHORTCUT_ARGS, START_CAP, START_WINDOW_MS, MSG_ALREADY_OPEN, UserError };
