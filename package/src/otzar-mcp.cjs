@@ -9,7 +9,9 @@
 //   * "otzar-mcp.exe shortcut" writes one .lnk on the user's desktop (IT-779); nothing else is written.
 //   * Exposes MCP tools over stdin/stdout: status, search, search_hits, get_page_text,
 //     get_page_image, book_info, and (IT-781) find_book, get_hit_context, list_references,
-//     go_to_reference.
+//     go_to_reference. IT-889 (behaviour from Yosef Schwartz's 1.5.x fork, see README): partial
+//     page reads (max_words), page-image crops, go_to_reference section_start / first_words /
+//     same_title_elsewhere, and server_version + the tool list in status.
 //
 // Security (kept from IT-741, tightened):
 //   * No listening socket at all. The agent talks to this process over stdio only.
@@ -28,7 +30,7 @@ const net = require("node:net");
 const path = require("node:path");
 
 const SERVER_NAME = "otzar-hachochma";
-const SERVER_VERSION = "1.1.1";
+const SERVER_VERSION = "1.2.0"; // IT-889: reported by status (server_version)
 const CDP_HOST = "127.0.0.1";
 // Versions this package was tested with. A difference is a warning, not an error.
 const TESTED_WITH = { electron: "18.2.0", otzarVer: 19, updatesVer: 7.40001 };
@@ -1092,16 +1094,25 @@ function resolvePage(pages, args) {
 // [firstWord, firstWord + numWords) window and returns at most ~200 words. Some indices have no
 // word (graphics, punctuation), so positions:true is asked for as well: it returns the absolute
 // index of every returned word, which is the same numbering as the search hit offsets.
-async function ocrRange(s, book, page, pd, start, n) {
+// The body of one OCR request (all values validated here). rect (IT-889): { y, height } of a band
+// of the page part, in the part's own units (pd.height); the route then returns only the words of
+// the window that lie in that band. Without rect: the whole part, as before.
+function ocrRequest(book, page, pd, start, n, rect = null) {
   const pageId = int(pd.pageId ?? page.id, "pageId");
-  const route = checkedPath(`api/books/${book}/pages/${pageId}/ocr`, [ROUTE_POST_OCR]);
+  const route = checkedPath(`api/books/${int(book, "book_id", 1)}/pages/${pageId}/ocr`, [ROUTE_POST_OCR]);
   const total = int(pd.numWords || 0, "numWords");
   const first = int(pd.firstWord || 0, "firstWord");
-  const base = { x: 0, y: 0, width: int(pd.width || 0, "width"), height: int(pd.height || 0, "height"),
+  const W = int(pd.width || 0, "width"), H = int(pd.height || 0, "height");
+  const base = { x: 0, y: rect ? int(rect.y, "y", 0, H) : 0, width: W, height: rect ? int(rect.height, "height", 0, H) : H,
     startWord: int(start, "startWord"), numWord: int(n, "numWord", 1, OCR_CHUNK), search: [],
-    pageData: { id: int(pd.id, "id"), width: int(pd.width || 0, "width"), height: int(pd.height || 0, "height"),
+    pageData: { id: int(pd.id, "id"), width: W, height: H,
       margin: Number(pd.margin) || 0, firstWord: first, numWords: total,
       letter: String(pd.letter ?? ""), pageId, userId: Number(pd.userId) || 0 } };
+  return { route, base };
+}
+
+async function ocrRange(s, book, page, pd, start, n) {
+  const { route, base } = ocrRequest(book, page, pd, start, n);
   const [words, idx] = await s.evaluate(`(async () => {
     const a = globalThis.AXIOS_OFFLINE, u = ${JSON.stringify(route)}, b = ${JSON.stringify(base)};
     const t = await a.post(u, Object.assign({}, b, { positions: false }));
@@ -1116,16 +1127,169 @@ async function ocrRange(s, book, page, pd, start, n) {
   return out;
 }
 
-async function pageWords(s, book, page) {
+// IT-889: does the band [y, y + height) of the page part hold the word with absolute index abs?
+// One OCR request for that single word, limited to the band.
+async function ocrRectHas(s, book, page, pd, abs, y, height) {
+  const { route, base } = ocrRequest(book, page, pd, abs, 1, { y, height });
+  const words = await s.evaluate(`(async () => {
+    const r = await globalThis.AXIOS_OFFLINE.post(${JSON.stringify(route)}, Object.assign({}, ${JSON.stringify(base)}, { positions: false }));
+    return r.data; })()`);
+  return Array.isArray(words) && words.some((w) => String(w) !== "");
+}
+
+// --- IT-889: page-image crops ---
+const FIRST_WORDS = 12;
+const IMAGE_JPEG_QUALITY = 0.8;
+// part -> band of the page height, in percent. They overlap, so a line at a border is in both.
+const IMAGE_PARTS = { top: [0, 40], middle: [30, 70], bottom: [60, 100] };
+// The band around a located phrase: this much of the page height above and below it, and at least
+// IMAGE_TEXT_MIN_BAND in all (a few lines of context on each side).
+const IMAGE_TEXT_MARGIN = 0.08;
+const IMAGE_TEXT_MIN_BAND = 0.15;
+const LOCATE_STEPS = 8; // halvings per word: 1/256 of the page height
+
+// A word as it is compared: letters and digits only (no nikud, punctuation, gershayim).
+const normWord = (w) => String(w).normalize("NFC").replace(/[^\p{L}\p{N}]/gu, "");
+function phraseWords(text) {
+  return String(text).split(/[\s־\-]+/).map(normWord).filter(Boolean);
+}
+// Finds the phrase in the page's words [{ w, abs }]: the whole phrase as consecutive words, else
+// the longest run of 2 or more consecutive phrase words (OCR errors break some words). Returns
+// { from, to (indices into words), matched, of } or null. A page word also matches with one or two
+// Hebrew prefix letters before the wanted word ("ואמר" for "אמר"), as the text often has them.
+const PREFIX_RE = /^[והבלמשכד]{1,2}$/;
+const wordMatches = (page, want) => page === want || (want.length >= 2 && page.endsWith(want) && PREFIX_RE.test(page.slice(0, page.length - want.length)));
+function findPhrase(words, phrase) {
+  const want = Array.isArray(phrase) ? phrase : phraseWords(phrase);
+  if (!want.length) return null;
+  const list = words.map((x, i) => ({ k: normWord(x.w), i })).filter((x) => x.k);
+  for (let len = want.length; len >= Math.min(2, want.length); len--) {
+    for (let a = 0; a + len <= want.length; a++) {
+      for (let j = 0; j + len <= list.length; j++) {
+        let ok = true;
+        for (let t = 0; t < len && ok; t++) ok = wordMatches(list[j + t].k, want[a + t]);
+        if (ok) return { from: list[j].i, to: list[j + len - 1].i, matched: len, of: want.length };
+      }
+    }
+  }
+  return null;
+}
+// Narrows the vertical place of one word by halves. has(y, height) -> Promise<bool> asks whether
+// the band holds the word. Returns the fraction (0..1) of the height where the word's band starts
+// to hold it, or null when the route does not answer by bands: it does not find the word on the
+// whole part, or it also finds it in a sliver at the very top (so the band is ignored).
+async function locateWord(has, H, steps = LOCATE_STEPS) {
+  if (!(H > 0) || !(await has(0, H))) return null;
+  if (await has(0, Math.max(1, Math.floor(H / 1000)))) return null;
+  let lo = 0, hi = H;
+  for (let i = 0; i < steps && hi - lo > 1; i++) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (await has(0, mid)) hi = mid; else lo = mid;
+  }
+  return hi / H;
+}
+// The band (fractions 0..1) around a phrase whose words start at f1 and end at f2.
+function bandAround(f1, f2, margin = IMAGE_TEXT_MARGIN, min = IMAGE_TEXT_MIN_BAND) {
+  let a = Math.min(f1, f2) - margin, b = Math.max(f1, f2) + margin;
+  if (b - a < min) { const c = (a + b) / 2; a = c - min / 2; b = c + min / 2; }
+  if (a < 0) { b -= a; a = 0; }
+  if (b > 1) { a = Math.max(0, a - (b - 1)); b = 1; }
+  return [a, b];
+}
+const pct = (f) => Math.round(f * 1000) / 10;
+// Which crop the arguments ask for (validated before any Otzar call, see precheck). null = the
+// whole page.
+function cropRequest(args) {
+  const ways = [args.text != null && "text", args.part != null && "part", (args.y_from_pct != null || args.y_to_pct != null) && "y"].filter(Boolean);
+  if (ways.length > 1) throw new UserError("Give only one of text, part, or y_from_pct/y_to_pct.");
+  if (ways[0] === "text") {
+    if (!phraseWords(args.text).length) throw new UserError("text must contain at least one word");
+    return { by: "text", text: args.text };
+  }
+  if (ways[0] === "part") return { by: "part", part: args.part, band: IMAGE_PARTS[args.part].map((x) => x / 100) };
+  if (ways[0] === "y") {
+    const a = args.y_from_pct ?? 0, b = args.y_to_pct ?? 100;
+    if (b - a < 5) throw new UserError("y_to_pct must be at least 5 more than y_from_pct");
+    return { by: "y", band: [a / 100, b / 100] };
+  }
+  return null;
+}
+
+// Locates a phrase on a page and returns the crop band. Reads the page's OCR only up to the
+// phrase, then narrows its first and last word by bands. When the route does not answer by bands,
+// the place is estimated from the word's order in its page part (located_by "word_order").
+async function locatePhrase(s, book, page, text) {
+  const want = phraseWords(text);
+  const r = await readPage(s, book, page, (w) => { const f = findPhrase(w, want); return !!f && f.matched === want.length; });
+  const f = findPhrase(r.words, want);
+  if (!f) return { phrase_found: false };
+  const at = [r.words[f.from], r.words[f.to]];
+  const parts = page.pagedata || [];
+  const partOf = (abs) => parts.find((pd) => abs >= Number(pd.firstWord) && abs < Number(pd.firstWord) + Number(pd.numWords));
+  const out = { phrase_found: true, matched_words: f.matched, phrase_words: f.of,
+    words_found: r.words.slice(f.from, f.to + 1).map((x) => x.w).join(" ") };
+  const fr = [];
+  let by = "text";
+  for (const x of at) {
+    if (fr.length && x === at[0]) { fr.push(fr[0]); break; } // a one-word match: located once
+    const pd = x.abs != null ? partOf(x.abs) : null;
+    if (!pd) { by = null; break; }
+    const H = int(pd.height || 0, "height");
+    let y = await locateWord((y0, h) => ocrRectHas(s, book, page, pd, x.abs, y0, h), H);
+    if (y == null) { by = "word_order"; y = (x.abs - Number(pd.firstWord)) / Math.max(1, Number(pd.numWords)); }
+    fr.push(y);
+  }
+  if (!by) {
+    // No word position from the OCR route: estimate from the word's order on the whole page.
+    by = "word_order";
+    fr.length = 0;
+    for (const i of [f.from, f.to]) fr.push(i / Math.max(1, r.words.length));
+  }
+  out.located_by = by;
+  if (parts.length > 1 || by === "word_order") out.approximate = true;
+  out.band = bandAround(fr[0], fr[1]);
+  return out;
+}
+
+// IT-889: the OCR reads of one page, in reading order: one per 200-word window of each page part.
+function pageChunks(page) {
   const out = [];
   for (const pd of page.pagedata || []) {
     const total = int(pd.numWords || 0, "numWords");
     const first = int(pd.firstWord || 0, "firstWord");
-    for (let start = first; start < first + total; start += OCR_CHUNK) {
-      out.push(...(await ocrRange(s, book, page, pd, start, Math.min(OCR_CHUNK, first + total - start))));
-    }
+    for (let start = first; start < first + total; start += OCR_CHUNK) out.push({ pd, start, n: Math.min(OCR_CHUNK, first + total - start) });
   }
   return out;
+}
+// IT-889: reads the chunks in order and stops as soon as enough(words) is true, so a caller that
+// needs only the start of a page (max_words, first_words) or one phrase reads only the chunks it
+// needs. read(chunk) -> [{ w, abs }]. Pure (the reads are passed in), tested offline.
+async function readChunks(chunks, read, enough = null) {
+  const words = [];
+  let n = 0;
+  for (const c of chunks) {
+    words.push(...(await read(c)));
+    n++;
+    if (enough && enough(words)) break;
+  }
+  return { words, chunks_read: n, complete: n === chunks.length };
+}
+function readPage(s, book, page, enough) {
+  return readChunks(pageChunks(page), (c) => ocrRange(s, book, page, c.pd, c.start, c.n), enough);
+}
+async function pageWords(s, book, page) {
+  return (await readPage(s, book, page)).words;
+}
+// The first n OCR words of a page as one line (IT-889: first_words of go_to_reference), or null
+// when they cannot be read. Never throws: it is extra information.
+async function firstWords(s, book, page, n = FIRST_WORDS) {
+  try {
+    const r = await readPage(s, book, page, (w) => w.length >= n);
+    return r.words.slice(0, n).map((x) => x.w).join(" ");
+  } catch (e) {
+    if (/^CDP /.test(e.message)) throw e;
+    return null;
+  }
 }
 
 // --- hits of the current search in one book (shared by search_hits and get_hit_context) ---
@@ -1244,12 +1408,23 @@ async function toolGetPageText(args) {
   return withSession(async (s) => {
     const pages = await pagesOf(s, book);
     const page = resolvePage(pages, args);
-    const words = await pageWords(s, book, page);
-    const maxWords = args.max_words ? int(args.max_words, "max_words", 1, 100000) : words.length;
-    const text = words.slice(0, maxWords).map((x) => x.w).filter(Boolean).join(" ");
-    return { book_id: book, page: page.position, page_label: page.pagedata?.[0]?.letter || null, pages_in_book: pages.length,
-      words: words.length, truncated: maxWords < words.length, text: text || "(no OCR text on this page)" };
+    const maxWords = args.max_words != null ? int(args.max_words, "max_words", 1, 100000) : null;
+    // IT-889: with max_words only the 200-word reads needed for them are made.
+    const r = await readPage(s, book, page, maxWords ? (w) => w.length >= maxWords : null);
+    return pageTextResult(book, page, pages.length, r, maxWords);
   });
+}
+// The get_page_text answer for a (maybe partial) read. Pure, tested offline.
+//  words:     the number of OCR words on the page, when the whole page was read; null otherwise
+//  word_slots: (only when not read to the end) the page's word positions, an upper bound of words
+function pageTextResult(book, page, pagesInBook, r, maxWords) {
+  const shown = maxWords ? r.words.slice(0, maxWords) : r.words;
+  const text = shown.map((x) => x.w).filter(Boolean).join(" ");
+  const out = { book_id: book, page: page.position, page_label: page.pagedata?.[0]?.letter || null, pages_in_book: pagesInBook,
+    words: r.complete ? r.words.length : null, words_returned: shown.length,
+    truncated: !r.complete || shown.length < r.words.length, text: text || "(no OCR text on this page)" };
+  if (!r.complete) out.word_slots = (page.pagedata || []).reduce((n, pd) => n + (Number(pd.numWords) || 0), 0);
+  return out;
 }
 
 async function toolSearchHits(args) {
@@ -1289,46 +1464,96 @@ async function toolSearchHits(args) {
   });
 }
 
+// The page image, made inside Otzar's page (IT-889): the app's own page-image loader (decodes
+// DjVu/PDF exactly like the reader does; the webpack module is found by its export name, not by a
+// minified id), else the page currently shown in the reader. Then, only when asked, a band of it
+// (band = [from, to] as fractions of the height) and/or JPEG, drawn on a canvas of this page. So a
+// crop never sends the whole page over the connection. Nothing in Otzar's state is read or changed
+// beyond the loader's own cache; the canvas is never added to the document.
+const PAGE_IMAGE_PAGE_FN = `async (book, imgId, width, pos, band, fmt, quality) => {
+  ${PAGE_HELPERS}
+  let src = null, method = 'app image loader';
+  if (imgId) { const f = __exportFn('getImageAsDataUrl'); if (f) { try { src = await f(book, imgId, { resize: width }); } catch {} } }
+  if (typeof src !== 'string' || !src.startsWith('data:image/')) {
+    src = null; method = 'visible canvas';
+    const m = /#\\/b\\/(\\d+)\\/p\\/(\\d+)/.exec(location.hash);
+    if (m && Number(m[1]) === book && Number(m[2]) === pos) {
+      const c = [...document.querySelectorAll('canvas.img-canvas')].find((x) => x.offsetParent && x.width > 0);
+      if (c) src = c.toDataURL('image/png');
+    }
+  }
+  if (!src) return null;
+  const mime = fmt === 'png' ? 'image/png' : 'image/jpeg';
+  if (!band && src.startsWith('data:' + mime + ';')) return { url: src, method, source_length: src.length };
+  try {
+    const img = new Image(); img.src = src; await img.decode();
+    const W = img.naturalWidth, H = img.naturalHeight;
+    const y0 = band ? Math.min(H - 1, Math.max(0, Math.floor(H * band[0]))) : 0;
+    const y1 = band ? Math.min(H, Math.max(y0 + 1, Math.ceil(H * band[1]))) : H;
+    const c = document.createElement('canvas'); c.width = W; c.height = y1 - y0;
+    const g = c.getContext('2d');
+    if (mime === 'image/jpeg') { g.fillStyle = '#ffffff'; g.fillRect(0, 0, W, y1 - y0); } // JPEG has no transparency
+    g.drawImage(img, 0, y0, W, y1 - y0, 0, 0, W, y1 - y0);
+    return { url: c.toDataURL(mime, quality), method, source_length: src.length, page_px: { width: W, height: H }, crop_px: { y: y0, height: y1 - y0 } };
+  } catch (e) { return { error: String(e && e.message || e).slice(0, 200), method }; }
+}`;
+
 async function toolGetPageImage(args) {
   const book = int(args.book_id, "book_id", 1);
   const width = int(args.width ?? 1000, "width", 300, 3000);
+  const fmt = args.format === "png" ? "png" : "jpeg";
+  const want = cropRequest(args);
   return withSession(async (s) => {
     const pages = await pagesOf(s, book);
     const page = resolvePage(pages, args);
     const pos = int(page.position, "position", 1);
+    const base = { book_id: book, page: pos, page_label: page.pagedata?.[0]?.letter || null, pages_in_book: pages.length };
+    // A text crop is located first, from the OCR (cheap); the image is made only once it is found.
+    let crop = null;
+    if (want && want.by === "text") {
+      const loc = await locatePhrase(s, book, page, want.text);
+      if (!loc.phrase_found) {
+        return { ...base, crop: { located_by: "text", phrase_found: false },
+          hint: "The words were not found in this page's OCR text, so no image was sent. Try fewer or other words (OCR may differ from the print), check the page with get_page_text, or use part or y_from_pct/y_to_pct." };
+      }
+      const { band, ...rest } = loc;
+      crop = { ...rest, band };
+    } else if (want) {
+      crop = { located_by: want.by, ...(want.part ? { part: want.part } : {}), band: want.band };
+    }
     const imgPageId = await apiGet(s, `api/books/pageName/${book}/${pos}`);
-    let dataUrl = null;
-    let method = "app image loader";
-    if (typeof imgPageId === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(imgPageId)) {
-      // Uses the app's own page-image loader (decodes DjVu/PDF exactly like the reader does).
-      // The webpack module is looked up by its exported function name, not by a minified id.
-      dataUrl = await s.evaluate(`(async () => { ${PAGE_HELPERS}
-        const f = __exportFn('getImageAsDataUrl');
-        if (!f) return null;
-        return await f(${book}, ${JSON.stringify(imgPageId)}, { resize: ${width} });
-      })()`, 90_000).catch(() => null);
-    }
-    if (!dataUrl) {
-      // Fallback: the page currently shown in the reader (canvas export works in the background).
-      method = "visible canvas";
-      dataUrl = await s.evaluate(`(() => {
-        const m = /#\\/b\\/(\\d+)\\/p\\/(\\d+)/.exec(location.hash);
-        if (!m || Number(m[1]) !== ${book} || Number(m[2]) !== ${pos}) return null;
-        const c = [...document.querySelectorAll('canvas.img-canvas')].find((x) => x.offsetParent && x.width > 0);
-        return c ? c.toDataURL('image/png') : null; })()`);
-      if (!dataUrl) throw new UserError("Could not load the page image with this Otzar version. Open the page in Otzar and try again.");
-    }
-    const m = /^data:(image\/[a-z]+);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
-    if (!m) throw new Error("unexpected image data");
-    if (m[2].length < 12000 && method === "app image loader") {
-      // A tiny image is the app's "error displaying the book" placeholder.
-      state.warnings.add("A page image came back as a small placeholder; the book may be outside your license package or unreadable.");
-    }
-    const png = Buffer.from(m[2].slice(0, 40), "base64");
-    const dims = m[1] === "image/png" && png.length >= 24 ? { width: png.readUInt32BE(16), height: png.readUInt32BE(20) } : {};
-    return { image: { mimeType: m[1], data: m[2] }, meta: { book_id: book, page: pos, page_label: page.pagedata?.[0]?.letter || null,
-      pages_in_book: pages.length, requested_width: width, ...dims, method } };
+    const imgId = typeof imgPageId === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(imgPageId) ? imgPageId : null;
+    const r = await s.evaluate(`(${PAGE_IMAGE_PAGE_FN})(${book}, ${JSON.stringify(imgId)}, ${width}, ${pos}, ${JSON.stringify(crop ? crop.band : null)}, ${JSON.stringify(fmt)}, ${IMAGE_JPEG_QUALITY})`, 90_000);
+    if (!r) throw new UserError("Could not load the page image with this Otzar version. Open the page in Otzar and try again.");
+    if (r.error) throw new UserError(`The page image was loaded but could not be ${crop ? "cropped" : "converted"} (${r.error}). Try format "png" without a crop.`);
+    return pageImageResult(base, r, { width, fmt, crop });
   });
+}
+
+// The get_page_image answer from the page function's result. Pure, tested offline.
+function pageImageResult(base, r, { width, fmt, crop }) {
+  const m = /^data:(image\/[a-z]+);base64,([A-Za-z0-9+/=]+)$/.exec(r.url || "");
+  if (!m) throw new Error("unexpected image data");
+  if (r.source_length < 12000 && r.method === "app image loader") {
+    // A tiny image is the app's "error displaying the book" placeholder.
+    state.warnings.add("A page image came back as a small placeholder; the book may be outside your license package or unreadable.");
+  }
+  const bytes = Math.floor((m[2].length * 3) / 4) - (m[2].endsWith("==") ? 2 : m[2].endsWith("=") ? 1 : 0);
+  let page_px = r.page_px || null, dims = {};
+  if (r.crop_px && page_px) dims = { width: page_px.width, height: r.crop_px.height };
+  else if (page_px) dims = { ...page_px };
+  else if (m[1] === "image/png") {
+    const png = Buffer.from(m[2].slice(0, 40), "base64");
+    if (png.length >= 24) { dims = { width: png.readUInt32BE(16), height: png.readUInt32BE(20) }; page_px = { ...dims }; }
+  }
+  const meta = { ...base, requested_width: width, ...dims, page_px, format: m[1] === "image/png" ? "png" : m[1] === "image/jpeg" ? "jpeg" : m[1], bytes, method: r.method };
+  if (fmt !== meta.format) meta.format_note = `Asked for ${fmt}; Otzar returned ${meta.format}.`;
+  if (crop) {
+    const { band, ...rest } = crop;
+    meta.crop = { ...rest, y_from_pct: pct(band[0]), y_to_pct: pct(band[1]) };
+    if (r.crop_px) meta.crop.y_px = r.crop_px.y;
+  }
+  return { image: { mimeType: m[1], data: m[2] }, meta };
 }
 
 async function toolBookInfo(args) {
@@ -1670,15 +1895,93 @@ function findReference(data, ref) {
     return {
       found: true, matched_title: r.title, type: r.type, match: REF_TIERS[tier], ...pageFor(data, r.page),
       next_reference: nx ? { title: nx.title, ...pageFor(data, nx.page) } : null,
-      candidates,
+      candidates, ...sameTitleElsewhere(data, refs, r),
     };
   }
+  // IT-889: no title has the reference, but it names a section by its number ("סימן כח"): the
+  // start of that section in the book's own numbering.
+  const sec = sectionStart(data, refs, ref);
+  if (sec) return sec;
   // No index entry: a printed page/daf label ("יג", "יג א").
   for (const v of variants) {
     const p = data.pages.find((x) => normTitle(x[1]) === v) || data.pages.find((x) => normTitle(x[1]) === `${v} א`);
     if (p) return { found: true, matched_title: null, type: null, match: "page_label", page: p[0], page_label: p[1] || null, next_reference: null, candidates: [] };
   }
   return { found: false };
+}
+
+// IT-889: the other places of the matched title, when the index has it more than once (a book that
+// repeats "רמז ב" in every part). Up to 3, on other pages, in page order. Returns {} when none.
+function sameTitleElsewhere(data, refs, r) {
+  const seen = new Set([r.page]);
+  const others = [];
+  for (const x of refs) {
+    if (x === r || x.norm !== r.norm || seen.has(x.page)) continue;
+    seen.add(x.page);
+    others.push(x);
+  }
+  if (!others.length) return {};
+  return {
+    same_title_count: others.length + 1,
+    same_title_elsewhere: others.slice(0, 3).map((x) => ({ title: x.title, type: x.type, ...pageFor(data, x.page) })),
+  };
+}
+
+// --- IT-889: section-word fallback ---
+// Words that put a section's number after them. "סי" is "סי'" after normTitle.
+const SECTION_WORDS = new Set(["סימן", "סי", "סעיף", "סע", "הלכה", "פרק", "אות"]);
+const HEB_NUM_VALUE = { א: 1, ב: 2, ג: 3, ד: 4, ה: 5, ו: 6, ז: 7, ח: 8, ט: 9, י: 10, כ: 20, ך: 20, ל: 30, מ: 40, ם: 40,
+  נ: 50, ן: 50, ס: 60, ע: 70, פ: 80, ף: 80, צ: 90, ץ: 90, ק: 100, ר: 200, ש: 300, ת: 400 };
+// A Hebrew number (letters in falling value, טו/טז) or digits. "משפט" is not one: its values rise.
+function isHebNum(t) {
+  if (/^\d{1,4}$/.test(t)) return true;
+  if (!/^[א-ת]{1,5}$/.test(t)) return false;
+  if (t === "טו" || t === "טז") return true;
+  const v = [...t].map((c) => HEB_NUM_VALUE[c]);
+  return v.every((x, i) => i === 0 || x <= v[i - 1]);
+}
+// "סימן כח" -> { word: "סימן", value: ["כח"] }; "סימן כח סעיף ב" -> value ["כח", "ב"]; else null.
+function sectionRef(ref) {
+  const toks = refVariants(ref)[0]?.split(" ") || [];
+  if (!SECTION_WORDS.has(toks[0])) return null;
+  const value = toks.filter((t) => !SECTION_WORDS.has(t));
+  if (!value.length || value.length > 3 || !value.every(isHebNum)) return null;
+  return { word: toks[0], value };
+}
+// Where does title (tokens T) end in the section's number? "end": T ends with the value; "plus1":
+// with the value and one more word (a seif of it: "חושן משפט כח א" for "סימן כח"). The word before
+// the value must not be a number itself, so "א כח" (siman א, seif כח) is not siman כח.
+function sectionFit(T, value) {
+  const fitsAt = (p) => p >= 0 && value.every((v, k) => T[p + k] === v) && (p === 0 || !isHebNum(T[p - 1]));
+  return { end: fitsAt(T.length - value.length), plus1: fitsAt(T.length - value.length - 1) };
+}
+function sectionStart(data, refs, ref) {
+  const sr = sectionRef(ref);
+  if (!sr) return null;
+  // One number (siman כח): its first seif ("... כח א") is the start, before a title that only ends
+  // in כח. Two or more (סימן כח סעיף ב): the exact ending first.
+  const order = sr.value.length === 1 ? ["plus1", "end"] : ["end", "plus1"];
+  const fit = (r) => sectionFit(r.norm.split(" "), sr.value);
+  const rank = (t) => { const k = REF_TYPE_ORDER.indexOf(t); return k < 0 ? REF_TYPE_ORDER.length : k; };
+  for (const how of order) {
+    const hits = refs.filter((r) => fit(r)[how]).sort((a, b) => a.page - b.page || rank(a.type) - rank(b.type) || a.i - b.i);
+    if (!hits.length) continue;
+    const r = hits[0];
+    const sameType = refs.filter((x) => x.type === r.type);
+    const after = sameType.slice(sameType.indexOf(r) + 1);
+    const nx = after.find((x) => { const f = fit(x); return !f.end && !f.plus1; });
+    const candidates = hits.slice(1, 6).map((c) => ({ title: c.title, type: c.type, ...pageFor(data, c.page), match: "section_start" }));
+    const shown = String(ref).trim();
+    return {
+      found: true, matched_title: r.title, type: r.type, match: "section_start", ...pageFor(data, r.page),
+      next_reference: nx ? { title: nx.title, ...pageFor(data, nx.page) } : null,
+      candidates, ...sameTitleElsewhere(data, refs, r),
+      note: `No index title is "${shown}". This is the first index entry (earliest page) whose title ends in "${sr.value.join(" ")}"` +
+        (how === "plus1" ? " and one more word" : "") +
+        `: where ${shown} starts in this book's own numbering. Check first_words, and check next_reference for where it ends.`,
+    };
+  }
+  return null;
 }
 
 function listReferences(data, { filter, type, limit, offset }) {
@@ -1724,7 +2027,17 @@ async function toolGoToReference(args) {
         hint: data.refs.length ? "No index entry matched. Call list_references with a filter (e.g. one word of the reference) to see the titles this book uses." : "This book has no index (tsiyunim) and no page with that label." };
     }
     const { found, ...rest } = r;
-    return { book_id: book, ref, found: true, ...rest };
+    const out = { book_id: book, ref, found: true, ...rest };
+    // IT-889: the first words of the page (and of each other place with the same title), so the
+    // agent can see at once whether it landed where it wanted. Read only up to those words.
+    let pages = null;
+    try { pages = await pagesOf(s, book); } catch (e) { if (/^CDP /.test(e.message)) throw e; }
+    const fw = async (pos) => { const p = pages && pages.find((x) => x.position === pos); return p ? firstWords(s, book, p) : null; };
+    out.first_words = await fw(out.page);
+    if (out.same_title_elsewhere) {
+      for (const x of out.same_title_elsewhere) x.first_words = await fw(x.page);
+    }
+    return out;
   });
 }
 
@@ -1744,6 +2057,11 @@ async function librarySizeCheck() {
     });
 }
 
+// IT-889: so an agent knows which version of this tool it talks to, and which tools it has.
+function serverInfo() {
+  return { server_version: SERVER_VERSION, tools: TOOLS.map((t) => t.name) };
+}
+
 async function toolStatus(args) {
   const port = await ensureOtzar();
   await waitReady(30_000);
@@ -1751,6 +2069,7 @@ async function toolStatus(args) {
   for (const w of p.warnings) state.warnings.add(w);
   state.checked = true;
   const out = {
+    ...serverInfo(),
     connected: true, cdp: `${CDP_HOST}:${port}`, started_by_this_tool: state.launchedByUs,
     install: state.install ? state.install.exe : (otzarProcesses()[0]?.exe || null),
     electron: p.electron, otzar_disk_version: p.otzarVer, otzar_update_version: p.updatesVer,
@@ -1773,7 +2092,7 @@ const PAGE_LABEL = { type: "string", minLength: 1, maxLength: 20, singleLine: tr
 const TOOLS = [
   {
     name: "status",
-    description: "Connect to Otzar HaChochma (starting it if needed) and report versions, capabilities and warnings. With coverage_check=true it also runs a control search (שבת) and warns if the search covers too few books. Note: the control search replaces what is shown in Otzar's search panel.",
+    description: "Connect to Otzar HaChochma (starting it if needed) and report server_version, the list of tools, versions, capabilities and warnings. With coverage_check=true it also runs a control search (שבת) and warns if the search covers too few books. Note: the control search replaces what is shown in Otzar's search panel.",
     inputSchema: { type: "object", properties: { coverage_check: { type: "boolean", description: "Run the control search (about 20 seconds)." } }, additionalProperties: false },
     run: toolStatus,
   },
@@ -1836,7 +2155,7 @@ const TOOLS = [
   },
   {
     name: "go_to_reference",
-    description: "The page where a reference starts in a book (siman, daf, halacha, chapter), from Otzar's own index, even when the scan does not show the number. Returns page and page_label for get_page_text / get_page_image, the matched index title, how it matched, and next_reference (where the next one starts). Nothing changes in Otzar's window.",
+    description: "The page where a reference starts in a book (siman, daf, halacha, chapter), from Otzar's own index, even when the scan does not show the number. Returns page and page_label for get_page_text / get_page_image, the matched index title, how it matched (match), next_reference (where the next one starts) and first_words (the page's first OCR words: check them). match \"section_start\": no title had the reference, so this is the first entry ending in that number (e.g. \"חושן משפט כח א\" for סימן כח); read the note. same_title_elsewhere: the same title on up to 3 other pages, each with its first_words. Nothing changes in Otzar's window.",
     inputSchema: { type: "object", properties: {
       book_id: BOOK_ID,
       ref: { type: "string", minLength: 1, maxLength: 100, singleLine: true, notBlank: true, description: "e.g. סימן קכג, הלכות תשובה ג א, ב א, דף יג., or reference_part from find_book." },
@@ -1845,20 +2164,26 @@ const TOOLS = [
   },
   {
     name: "get_page_text",
-    description: "OCR text of one page of a book (all words of the page, read in pages of 200 words internally). Give page (1-based position in the book, as in search_hits) or page_label (the printed page/daf label, e.g. יג).",
+    description: "OCR text of one page of a book. Give page (1-based position in the book, as in search_hits) or page_label (the printed page/daf label, e.g. יג). With max_words only the first words are read, which is much faster on long pages (Otzar returns 200 words per read); words is then null when the page was not read to the end, and word_slots is an upper bound.",
     inputSchema: { type: "object", properties: {
       book_id: BOOK_ID, page: PAGE, page_label: PAGE_LABEL,
-      max_words: { type: "integer", minimum: 1, maximum: 100000 },
+      max_words: { type: "integer", minimum: 1, maximum: 100000, description: "Read and return only this many words from the start of the page." },
     }, required: ["book_id"], additionalProperties: false },
     run: toolGetPageText,
   },
   {
     name: "get_page_image",
-    description: "Image (PNG) of one page of a book, rendered by Otzar itself, in the background. Use it to check the OCR text, read tables, vocalization or handwriting.",
+    description: "Image of one page of a book, rendered by Otzar itself, in the background. Use it to check the OCR text, read tables, vocalization or handwriting. Prefer a crop: text (a few words of the page) returns only the band of lines around them; or part (top/middle/bottom), or y_from_pct/y_to_pct. Give only one of these. JPEG by default (about half the size of PNG). Returns page_px (the whole page's size), bytes and crop (located_by, phrase_found, y_from_pct, y_to_pct). If the words are not found, no image is sent. Whole pages of large prints are big: ask for a crop when you need only a passage.",
     inputSchema: { type: "object", properties: {
       book_id: BOOK_ID, page: PAGE, page_label: PAGE_LABEL,
       width: { type: "integer", minimum: 300, maximum: 3000, description: "Pixel width (default 1000)." },
+      text: { type: "string", minLength: 1, maxLength: 100, singleLine: true, notBlank: true, description: "A few words of the page (as in its OCR text): only the band around them is returned." },
+      part: { type: "string", enum: ["top", "middle", "bottom"], description: "Only this part of the page (top 0-40%, middle 30-70%, bottom 60-100%)." },
+      y_from_pct: { type: "integer", minimum: 0, maximum: 95, description: "Top of the band, in percent of the page height (default 0)." },
+      y_to_pct: { type: "integer", minimum: 5, maximum: 100, description: "Bottom of the band, in percent of the page height (default 100)." },
+      format: { type: "string", enum: ["jpeg", "png"], description: "Default jpeg." },
     }, required: ["book_id"], additionalProperties: false },
+    precheck: (a) => { cropRequest(a); },
     run: toolGetPageImage,
   },
   {
@@ -1894,6 +2219,7 @@ function validateArgs(schema, args) {
       if (p.notBlank && !v.trim()) throw new UserError(`${k} is required`);
       if (v.length < (p.minLength ?? 0) || v.length > (p.maxLength ?? 1000)) throw new UserError(`${k} must be ${p.minLength ?? 0} to ${p.maxLength ?? 1000} characters`);
       if (p.singleLine && /[\u0000-\u001f\u007f]/.test(v)) throw new UserError(`${k} must be one line, without control characters`);
+      if (p.enum && !p.enum.includes(v)) throw new UserError(`${k} must be one of: ${p.enum.join(", ")}`);
       out[k] = v;
     } else if (p.type === "boolean") {
       if (typeof v !== "boolean") throw new UserError(`${k} must be true or false`);
@@ -1924,6 +2250,8 @@ async function callTool(name, args) {
   try {
     // Validation first: invalid arguments never reach ensureOtzar (and so can never start Otzar).
     const clean = validateArgs(tool.inputSchema, args);
+    // IT-889: checks across arguments (only one crop of get_page_image), also before any Otzar call.
+    if (tool.precheck) tool.precheck(clean);
     const result = await serial(async () => {
       if (name !== "status") { await ensureOtzar(); await versionCheckOnce(); }
       return tool.run(clean);
@@ -1965,12 +2293,13 @@ async function handle(msg) {
           capabilities: { tools: {} },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
           instructions: "Read-only access to the user's licensed Otzar HaChochma library on this PC. Call status first in a session. Cite book name and page label for every quote. " +
-            "To check a citation: find_book -> go_to_reference -> get_page_text; to judge hits cheaply use get_hit_context, and search with book_ids to stay inside one book. " +
+            "To check a citation: find_book -> go_to_reference (check first_words) -> get_page_text; to judge hits cheaply use get_hit_context, and search with book_ids to stay inside one book. " +
+            "To see a passage, ask get_page_image for a crop (text, part or y_from_pct/y_to_pct), not the whole page. " +
             "When a tool error says \"Tell the user\", relay that text to the user and wait for them; do not retry in a loop.",
         } });
       case "ping": return isReq && reply({ jsonrpc: "2.0", id, result: {} });
       case "tools/list":
-        return isReq && reply({ jsonrpc: "2.0", id, result: { tools: TOOLS.map(({ run, ...t }) => t) } });
+        return isReq && reply({ jsonrpc: "2.0", id, result: { tools: TOOLS.map(({ run, precheck, ...t }) => t) } });
       case "tools/call":
         return isReq && reply({ jsonrpc: "2.0", id, result: await callTool(params?.name, params?.arguments) });
       default:
@@ -2108,5 +2437,7 @@ async function cli() {
 
 if (isSea || require.main === module) cli();
 module.exports = { validateArgs, runSearch, SEARCH_SUBMIT_PAGE_FN, searchScopeReport, uiScopeKind, libraryBooksReport, withLibraryBooks, PAGE_HELPERS, checkedPath, ROUTES_GET, ROUTE_POST_OCR, ROUTE_GET_DATA, findInstall,
-  findReference, listReferences, refVariants, normTitle, groupOffsets, pageSegments, planHitWindow, hitText, cmdPorts,
+  findReference, listReferences, refVariants, normTitle, isHebNum, sectionRef, sectionFit, sameTitleElsewhere,
+  pageChunks, readChunks, pageTextResult, findPhrase, phraseWords, locateWord, bandAround, cropRequest, PAGE_IMAGE_PAGE_FN, pageImageResult, ocrRequest,
+  IMAGE_PARTS, FIRST_WORDS, SERVER_VERSION, serverInfo, locatePhrase, firstWords, groupOffsets, pageSegments, planHitWindow, hitText, cmdPorts,
   shortcutPopupText, MSG_STILL_LOADING, MSG_NO_DISK, STUCK_AFTER_MS, notAnsweringError, otzarDiskState, otzarLocalDir, DISK_MARKERS, DISK_PROBE_MS, scanDrives, probeDrive, BOOK_DATA_PAGE_FN, bookDataError, FIND_BOOK_PAGE_FN, findBookError, bundleFrame, findBooksOnce, POPUP_TIMEOUT_MS, BOOK_PREFIX_RE, startLockName, tryLock, otzarProcesses, cdpVersion, ensureOtzar, deps, state, TOOLS, callTool, errorText, makeShortcut, launchFromShortcut, SHORTCUT_NAME, SHORTCUT_ARGS, START_CAP, START_WINDOW_MS, MSG_ALREADY_OPEN, UserError };

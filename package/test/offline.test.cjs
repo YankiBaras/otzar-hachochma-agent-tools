@@ -1487,3 +1487,335 @@ test("IT-888 doctor: book-count numbers of the book-list store only, numbers and
   assert.deepEqual(r, { "bookList/getBooksCount": 45, "books/getLengthOfActiveStoreBooks": 161408,
     "bookList/getAllBooksSorted (length)": 102604, "bookList/getCurrentList (length)": 1, "bookList/getCurrentListType": "SAVED_LIST" });
 });
+
+// ---------------------------------------------------------------------------------------------
+// IT-889: the read-only improvements of Yosef Schwartz's 1.5.x fork (partial page reads, image
+// crops, go_to_reference section_start / first_words / same_title_elsewhere, status version).
+// ---------------------------------------------------------------------------------------------
+
+test("IT-889: invalid arguments of the new options are refused before any Otzar call", async () => {
+  reset();
+  const saved = { ...m.deps };
+  let spawned = 0, probed = 0;
+  m.deps.otzarProcesses = () => { probed++; return []; };
+  m.deps.findInstall = () => ({ exe: "Z:\\Otzar\\launcher\\bin\\x64\\app\\otzar.exe", source: "test" });
+  m.deps.spawn = () => { spawned++; return { unref() {} }; };
+  try {
+    const cases = [
+      ["get_page_image", { book_id: 1, part: "left" }, /^part must be one of: top, middle, bottom/],
+      ["get_page_image", { book_id: 1, format: "gif" }, /^format must be one of: jpeg, png/],
+      ["get_page_image", { book_id: 1, text: "אמר רבי", part: "top" }, /^Give only one of text, part, or y_from_pct/],
+      ["get_page_image", { book_id: 1, part: "top", y_to_pct: 50 }, /^Give only one of/],
+      ["get_page_image", { book_id: 1, y_from_pct: 50, y_to_pct: 52 }, /^y_to_pct must be at least 5 more/],
+      ["get_page_image", { book_id: 1, y_from_pct: 96 }, /^y_from_pct must be an integer between 0 and 95/],
+      ["get_page_image", { book_id: 1, text: "..." }, /^text must contain at least one word/],
+      ["get_page_image", { book_id: 1, text: "   " }, /^text is required/],
+      ["get_page_image", { book_id: 1, text: "a\nb" }, /^text must be one line/],
+      ["get_page_image", { book_id: 1, text: "x".repeat(101) }, /^text must be 1 to 100 characters/],
+      ["get_page_text", { book_id: 1, max_words: 0 }, /^max_words must be an integer/],
+    ];
+    for (const [name, args, re] of cases) {
+      const r = await m.callTool(name, args);
+      assert.equal(r.isError, true, `${name} ${JSON.stringify(args)}`);
+      assert.match(r.content[0].text, re, `${name} ${JSON.stringify(args)}`);
+    }
+    assert.equal(spawned, 0, "no Otzar was started");
+    assert.equal(probed, 0, "the process list was not even read");
+  } finally { Object.assign(m.deps, saved); }
+});
+
+test("IT-889: tools/list shows the new options and never the internal precheck", () => {
+  const img = m.TOOLS.find((t) => t.name === "get_page_image");
+  assert.deepEqual(Object.keys(img.inputSchema.properties), ["book_id", "page", "page_label", "width", "text", "part", "y_from_pct", "y_to_pct", "format"]);
+  assert.equal(typeof img.precheck, "function");
+  const listed = m.TOOLS.map(({ run, precheck, ...t }) => t);
+  assert.ok(listed.every((t) => !("precheck" in t) && !("run" in t)));
+  assert.ok(m.TOOLS.find((t) => t.name === "get_page_text").inputSchema.properties.max_words.description);
+});
+
+test("IT-889 status: server_version and the names of all tools", () => {
+  const info = m.serverInfo();
+  assert.equal(info.server_version, m.SERVER_VERSION);
+  assert.match(info.server_version, /^\d+\.\d+\.\d+$/);
+  assert.deepEqual(info.tools, ["status", "search", "search_hits", "get_hit_context", "find_book", "list_references", "go_to_reference", "get_page_text", "get_page_image", "book_info"]);
+});
+
+// A page of 2,434 words in one part, as the Vilna page in Schwartz's measurement.
+const LONG_PAGE = { position: 5, pagedata: [{ id: 1, pageId: 9, firstWord: 1000, numWords: 2434, width: 1000, height: 2000, letter: "ה" }] };
+
+test("IT-889 get_page_text: the page is read in 200-word windows; max_words stops after the windows it needs", async () => {
+  const chunks = m.pageChunks(LONG_PAGE);
+  assert.equal(chunks.length, 13);
+  assert.deepEqual([chunks[0].start, chunks[0].n, chunks[12].start, chunks[12].n], [1000, 200, 3400, 34]);
+  // Some word positions have no word (graphics): each window returns 180 words.
+  const reads = [];
+  const read = async (c) => { reads.push(c.start); return Array.from({ length: Math.min(180, c.n) }, (_, i) => ({ w: `w${c.start + i}`, abs: c.start + i })); };
+  const r60 = await m.readChunks(chunks, read, (w) => w.length >= 60);
+  assert.deepEqual(reads, [1000], "60 words: one read instead of 13");
+  assert.equal(r60.complete, false);
+  reads.length = 0;
+  const r300 = await m.readChunks(chunks, read, (w) => w.length >= 300);
+  assert.deepEqual(reads, [1000, 1200], "300 words: two reads (180 + 180)");
+  const out = m.pageTextResult(1, LONG_PAGE, 400, r300, 300);
+  assert.equal(out.words_returned, 300);
+  assert.equal(out.words, null, "the page was not read to the end: the total is not known");
+  assert.equal(out.word_slots, 2434);
+  assert.equal(out.truncated, true);
+  assert.equal(out.text.split(" ").length, 300);
+  reads.length = 0;
+  const all = await m.readChunks(chunks, read, null);
+  assert.equal(reads.length, 13);
+  const full = m.pageTextResult(1, LONG_PAGE, 400, all, null);
+  assert.deepEqual([full.words, full.words_returned, full.truncated, full.word_slots], [all.words.length, all.words.length, false, undefined]);
+  // max_words larger than the page: everything is read, and nothing is cut.
+  const big = m.pageTextResult(1, LONG_PAGE, 400, all, 100000);
+  assert.deepEqual([big.words, big.truncated], [all.words.length, false]);
+});
+
+test("IT-889 findPhrase: whole phrase, Hebrew prefix letters, nikud and punctuation, longest partial run, not found", () => {
+  const W = (s) => s.split(" ").map((w, i) => ({ w, abs: 50 + i }));
+  const page = W("ואמר לו רַבִּי, יוחנן: בשם ר\"ש בן יוחאי והלכה כמותו");
+  assert.deepEqual(m.findPhrase(page, "רבי יוחנן בשם"), { from: 2, to: 4, matched: 3, of: 3 });
+  assert.deepEqual(m.findPhrase(page, "אמר לו"), { from: 0, to: 1, matched: 2, of: 2 }, "ו before אמר");
+  assert.equal(m.findPhrase(W("ויאמר לו"), "אמר לו"), null, "י is not a prefix letter");
+  assert.deepEqual(m.findPhrase(page, "הלכה כמותו"), { from: 8, to: 9, matched: 2, of: 2 });
+  // One word misread by the OCR: the longest run of the rest is found.
+  assert.deepEqual(m.findPhrase(page, "רבי יוחנן בשמ רש"), { from: 2, to: 3, matched: 2, of: 4 });
+  assert.equal(m.findPhrase(page, "אין כאן כלום"), null);
+  assert.equal(m.findPhrase(page, "מלך"), null, "a prefix is not a free substring: מלך is not in כמותו");
+  assert.deepEqual(m.phraseWords("  רַבִּי־יוחנן, אמר! "), ["רבי", "יוחנן", "אמר"]);
+});
+
+test("IT-889 locateWord: narrows a word by halves; a route that ignores the band gives null", async () => {
+  const H = 2000;
+  const box = [671, 716]; // the word's top and bottom
+  let calls = 0;
+  const intersect = async (y, h) => { calls++; return box[0] < y + h && box[1] > y; };
+  const f = await m.locateWord(intersect, H);
+  assert.ok(Math.abs(f - box[0] / H) <= 2 / 256, String(f));
+  assert.ok(calls <= 10, `${calls} OCR requests`);
+  const contained = async (y, h) => box[0] >= y && box[1] <= y + h;
+  const g = await m.locateWord(contained, H);
+  assert.ok(Math.abs(g - box[1] / H) <= 2 / 256, String(g));
+  assert.equal(await m.locateWord(async () => true, H), null, "band ignored");
+  assert.equal(await m.locateWord(async () => false, H), null, "word not found at all");
+  assert.equal(await m.locateWord(async () => true, 0), null, "no height");
+});
+
+test("IT-889 crop bands: parts, y percentages, the band around a phrase, clamped to the page", () => {
+  assert.deepEqual(m.cropRequest({ part: "top" }), { by: "part", part: "top", band: [0, 0.4] });
+  assert.deepEqual(m.cropRequest({ part: "bottom" }).band, [0.6, 1]);
+  assert.deepEqual(m.cropRequest({ y_from_pct: 20 }), { by: "y", band: [0.2, 1] });
+  assert.deepEqual(m.cropRequest({ y_to_pct: 30 }), { by: "y", band: [0, 0.3] });
+  assert.deepEqual(m.cropRequest({ text: "אמר רבי" }), { by: "text", text: "אמר רבי" });
+  assert.equal(m.cropRequest({}), null);
+  const near = (a, b) => a.every((x, i) => Math.abs(x - b[i]) < 1e-9);
+  assert.ok(near(m.bandAround(0.5, 0.6), [0.42, 0.68]));
+  assert.ok(near(m.bandAround(0.5, 0.5), [0.42, 0.58]));
+  assert.ok(near(m.bandAround(0.5, 0.5, 0.02), [0.425, 0.575]), "at least 15% of the page");
+  assert.ok(near(m.bandAround(0.01, 0.02), [0, 0.17]), "clamped at the top, same height");
+  assert.ok(near(m.bandAround(0.99, 0.99), [0.84, 1]), "clamped at the bottom, same height");
+  assert.ok(near(m.bandAround(0.6, 0.3), [0.22, 0.68]), "order of the two words does not matter");
+});
+
+// A fake OCR route over one page: word k (abs) is on line (k - firstWord) / 10, each line 1/30 of
+// the height. It answers the tool's own OCR requests (ocrRange: two POSTs; ocrRectHas: one) from
+// the request body the tool built, and counts them.
+function fakeOcrSession(page, { band = "intersect", word = (k) => `w${k}` } = {}) {
+  const pd = page.pagedata[0];
+  const lineH = pd.height / 30;
+  const boxOf = (k) => { const line = Math.floor((k - pd.firstWord) / 10); return [line * lineH + 5, line * lineH + lineH - 5]; };
+  const s = { reads: 0, rects: 0, async evaluate(expr) {
+    // ocrRange: "b = {...};" then two POSTs; ocrRectHas: the body inline in one POST.
+    const m1 = /, b = (\{.*\});\n/.exec(expr) || /Object\.assign\(\{\}, (\{[\s\S]*?\}), \{ positions: false \}\)/.exec(expr);
+    assert.ok(m1, "an OCR request");
+    const b = JSON.parse(m1[1]);
+    assert.match(expr, /api\/books\/\d+\/pages\/9\/ocr/);
+    const full = b.y === 0 && b.height === pd.height;
+    const inBand = (k) => { if (full || band === "ignore") return true; const [t, u] = boxOf(k); return t < b.y + b.height && u > b.y; };
+    const ks = [];
+    for (let k = b.startWord; k < Math.min(b.startWord + b.numWord, pd.firstWord + pd.numWords); k++) if (inBand(k)) ks.push(k);
+    if (/positions: true/.test(expr)) { s.reads++; return [ks.map(word).concat([""]), ks]; }
+    s.rects++;
+    return ks.map(word);
+  } };
+  return { s, boxOf };
+}
+const OCR_PAGE = { position: 3, pagedata: [{ id: 1, pageId: 9, firstWord: 100, numWords: 300, width: 1000, height: 3000, letter: "ג" }] };
+
+test("IT-889 locatePhrase: reads the OCR only up to the phrase, then finds its lines by bands", async () => {
+  const { s, boxOf } = fakeOcrSession(OCR_PAGE);
+  const r = await m.locatePhrase(s, 7, OCR_PAGE, "w145 w146 w147");
+  assert.equal(r.phrase_found, true);
+  assert.equal(r.located_by, "text");
+  assert.equal(r.approximate, undefined);
+  assert.equal(r.words_found, "w145 w146 w147");
+  assert.equal(s.reads, 1, "the phrase is in the first 200 words: one read");
+  assert.ok(s.rects <= 20, `${s.rects} band requests`);
+  const top = boxOf(145)[0] / 3000;
+  assert.ok(r.band[0] <= top && r.band[1] >= top && r.band[1] - r.band[0] >= 0.15 - 1e-9, JSON.stringify(r.band));
+  assert.ok(Math.abs(r.band[0] - (top - 0.08)) < 0.01, "the band starts a few lines above the phrase");
+  // The phrase on two lines (w149 ends line 4, w150 starts line 5): the band holds both.
+  const two = await m.locatePhrase(fakeOcrSession(OCR_PAGE).s, 7, OCR_PAGE, "w149 w150");
+  assert.ok(two.band[1] >= boxOf(150)[0] / 3000);
+  // In the second 200 words: two reads.
+  const late = fakeOcrSession(OCR_PAGE);
+  assert.equal((await m.locatePhrase(late.s, 7, OCR_PAGE, "w350")).phrase_found, true);
+  assert.equal(late.s.reads, 2);
+  // Not on the page: the whole page is read, and nothing is located.
+  const none = fakeOcrSession(OCR_PAGE);
+  assert.deepEqual(await m.locatePhrase(none.s, 7, OCR_PAGE, "x1 x2"), { phrase_found: false });
+  assert.equal(none.s.reads, 2);
+  assert.equal(none.s.rects, 0);
+});
+
+test("IT-889 locatePhrase: a route that ignores the band -> the place is estimated from the word order, and says so", async () => {
+  const { s } = fakeOcrSession(OCR_PAGE, { band: "ignore" });
+  const r = await m.locatePhrase(s, 7, OCR_PAGE, "w250");
+  assert.equal(r.located_by, "word_order");
+  assert.equal(r.approximate, true);
+  const f = (250 - 100) / 300;
+  assert.ok(r.band[0] < f && r.band[1] > f, JSON.stringify(r.band));
+});
+
+test("IT-889 firstWords: only the start of the page is read; a failed read is null, a lost connection is not hidden", async () => {
+  const { s } = fakeOcrSession(LONG_PAGE);
+  const fw = await m.firstWords(s, 7, LONG_PAGE);
+  assert.equal(fw.split(" ").length, m.FIRST_WORDS);
+  assert.equal(fw.split(" ")[0], "w1000");
+  assert.equal(s.reads, 1);
+  assert.equal(await m.firstWords({ evaluate: async () => { throw new Error("evaluation failed"); } }, 7, OCR_PAGE), null);
+  await assert.rejects(m.firstWords({ evaluate: async () => { throw new Error("CDP connection closed"); } }, 7, OCR_PAGE), /CDP connection closed/);
+});
+
+test("IT-889 OCR band request: the band is validated and stays inside the page part; the route is the fixed OCR route", () => {
+  const pd = OCR_PAGE.pagedata[0];
+  const { route, base } = m.ocrRequest(7, OCR_PAGE, pd, 145, 1, { y: 600, height: 300 });
+  assert.equal(route, "api/books/7/pages/9/ocr");
+  assert.deepEqual([base.x, base.y, base.width, base.height, base.startWord, base.numWord], [0, 600, 1000, 300, 145, 1]);
+  assert.deepEqual([m.ocrRequest(7, OCR_PAGE, pd, 100, 200).base.y, m.ocrRequest(7, OCR_PAGE, pd, 100, 200).base.height], [0, 3000]);
+  assert.throws(() => m.ocrRequest(7, OCR_PAGE, pd, 145, 1, { y: 2900, height: 3001 }), /height must be an integer/);
+  assert.throws(() => m.ocrRequest(7, OCR_PAGE, pd, 145, 1, { y: -1, height: 10 }), /y must be an integer/);
+  assert.throws(() => m.ocrRequest(7, OCR_PAGE, pd, 145, 201), /numWord must be an integer/);
+});
+
+// The page-image function of get_page_image, run here against a fake loader, Image and canvas.
+async function runImagePage({ src = "data:image/png;base64,iVBORw0KGgo=", loader = true, hash = "", band = null, fmt = "jpeg", decodeFails = false } = {}) {
+  const log = [];
+  if (loader) fakeReq.c.imageLoader = { exports: { getImageAsDataUrl: async (book, id, opts) => { log.push(["load", book, id, opts.resize]); return src; } } };
+  else delete fakeReq.c.imageLoader;
+  globalThis.location = { hash };
+  globalThis.Image = class { set src(v) { log.push(["img", v.slice(0, 15)]); } get src() { return ""; }
+    async decode() { if (decodeFails) throw new Error("bad image"); this.naturalWidth = 1000; this.naturalHeight = 2000; } };
+  const ctx = { set fillStyle(v) { log.push(["fillStyle", v]); }, fillRect: (...a) => log.push(["fillRect", ...a]), drawImage: (img, ...a) => log.push(["drawImage", ...a]) };
+  const canvas = { width: 0, height: 0, getContext: () => ctx, toDataURL: (mime, q) => { log.push(["encode", mime, q, canvas.width, canvas.height]); return `data:${mime};base64,QUJDRA==`; } };
+  globalThis.document = { querySelector: () => null, querySelectorAll: () => [], createElement: (t) => { assert.equal(t, "canvas"); return canvas; } };
+  try {
+    const r = await (0, eval)(`(${m.PAGE_IMAGE_PAGE_FN})`)(7, "p0012", 1000, 3, band, fmt, 0.8);
+    return { r, log };
+  } finally { delete globalThis.document; delete globalThis.Image; delete globalThis.location; delete fakeReq.c.imageLoader; }
+}
+
+test("IT-889 page image: a band is cut from the loaded page inside Otzar's page, as JPEG on white", async () => {
+  const { r, log } = await runImagePage({ band: [0.3, 0.45] });
+  assert.deepEqual(log.find((x) => x[0] === "load"), ["load", 7, "p0012", 1000]);
+  assert.deepEqual(r.page_px, { width: 1000, height: 2000 });
+  assert.deepEqual(r.crop_px, { y: 600, height: 300 });
+  assert.deepEqual(log.find((x) => x[0] === "fillRect"), ["fillRect", 0, 0, 1000, 300]);
+  assert.deepEqual(log.find((x) => x[0] === "drawImage"), ["drawImage", 0, 600, 1000, 300, 0, 0, 1000, 300]);
+  assert.deepEqual(log.find((x) => x[0] === "encode"), ["encode", "image/jpeg", 0.8, 1000, 300]);
+  assert.equal(r.url, "data:image/jpeg;base64,QUJDRA==");
+  assert.equal(r.method, "app image loader");
+});
+
+test("IT-889 page image: PNG without a crop is sent as Otzar made it; JPEG without a crop is re-encoded; PNG crops keep transparency", async () => {
+  const png = await runImagePage({ fmt: "png" });
+  assert.equal(png.r.url, "data:image/png;base64,iVBORw0KGgo=");
+  assert.ok(!png.log.some((x) => x[0] === "img"), "not decoded at all");
+  const jpg = await runImagePage({});
+  assert.deepEqual(jpg.log.find((x) => x[0] === "encode"), ["encode", "image/jpeg", 0.8, 1000, 2000]);
+  const pngCrop = await runImagePage({ fmt: "png", band: [0, 0.4] });
+  assert.ok(!pngCrop.log.some((x) => x[0] === "fillRect"));
+  assert.deepEqual(pngCrop.r.crop_px, { y: 0, height: 800 });
+});
+
+test("IT-889 page image: no loader and another page on screen -> null; a decode failure is returned as data", async () => {
+  assert.equal((await runImagePage({ loader: false, hash: "#/b/7/p/4" })).r, null);
+  const bad = await runImagePage({ band: [0, 0.4], decodeFails: true });
+  assert.equal(bad.r.error, "bad image");
+});
+
+test("IT-889 pageImageResult: bytes, page_px, crop in percent; a PNG's size from its header", () => {
+  const base = { book_id: 7, page: 3, page_label: "ג", pages_in_book: 10 };
+  const crop = { located_by: "text", phrase_found: true, matched_words: 3, phrase_words: 3, words_found: "a b c", band: [0.22, 0.371] };
+  const r = m.pageImageResult(base, { url: "data:image/jpeg;base64,QUJDRA==", method: "app image loader", source_length: 900000,
+    page_px: { width: 1000, height: 2000 }, crop_px: { y: 440, height: 302 } }, { width: 1000, fmt: "jpeg", crop });
+  assert.equal(r.image.mimeType, "image/jpeg");
+  assert.deepEqual([r.meta.bytes, r.meta.format, r.meta.width, r.meta.height], [4, "jpeg", 1000, 302]);
+  assert.deepEqual(r.meta.page_px, { width: 1000, height: 2000 });
+  assert.deepEqual(r.meta.crop, { located_by: "text", phrase_found: true, matched_words: 3, phrase_words: 3, words_found: "a b c", y_from_pct: 22, y_to_pct: 37.1, y_px: 440 });
+  // A 1x2 PNG header, sent as is.
+  const head = Buffer.alloc(33); Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(head); head.writeUInt32BE(1, 16); head.writeUInt32BE(2, 20);
+  const p = m.pageImageResult(base, { url: `data:image/png;base64,${head.toString("base64")}`, method: "visible canvas", source_length: 50 }, { width: 800, fmt: "png", crop: null });
+  assert.deepEqual([p.meta.width, p.meta.height, p.meta.page_px.width, p.meta.bytes, p.meta.crop], [1, 2, 1, 33, undefined]);
+});
+
+// קצות החושן-like: catalogue titles per seif ("חושן משפט כח א"), a seif כח of siman א ("א כח")
+// earlier in the book, and a title that only ends in כח.
+const KTZ = {
+  refs: [["הקדמה", 2, 1], ["א כח", 5, 1], ["חושן משפט כז ב", 80, 1], ["חושן משפט כח א", 91, 1], ["חושן משפט כח ב", 95, 1],
+    ["חושן משפט כח ג", 99, 1], ["חושן משפט כט א", 109, 1], ["מפתח כח", 150, 1]],
+  pages: Array.from({ length: 200 }, (_, i) => [i + 1, `L${i + 1}`]),
+};
+
+test("IT-889 go_to_reference section_start: סימן כח -> the first seif of כח, never 'א כח' (siman א seif כח)", () => {
+  const r = m.findReference(KTZ, "סימן כח");
+  assert.equal(r.found, true);
+  assert.equal(r.match, "section_start");
+  assert.equal(r.matched_title, "חושן משפט כח א");
+  assert.deepEqual([r.page, r.page_label], [91, "L91"]);
+  assert.deepEqual(r.next_reference, { title: "חושן משפט כט א", page: 109, page_label: "L109" }, "the next siman, not the next seif");
+  assert.deepEqual(r.candidates.map((c) => c.title), ["חושן משפט כח ב", "חושן משפט כח ג"]);
+  assert.match(r.note, /^No index title is "סימן כח"\..*one more word/);
+  assert.equal(m.findReference(KTZ, "סי' כ\"ח").matched_title, "חושן משפט כח א", "abbreviation and gershayim");
+  // Without any seif title of כח, a title that only ends in כח; "א כח" is still never taken.
+  const only = { ...KTZ, refs: KTZ.refs.filter((x) => !/משפט כח/.test(x[0])) };
+  const o = m.findReference(only, "סימן כח");
+  assert.equal(o.matched_title, "מפתח כח");
+  assert.equal(o.match, "section_start");
+  const noneLeft = { ...KTZ, refs: [["א כח", 5, 1], ["ב כח", 9, 1]] };
+  assert.equal(m.findReference(noneLeft, "סימן כח").found, false);
+});
+
+test("IT-889 section_start: two numbers match the exact ending; an existing title match is never replaced; no section word, no fallback", () => {
+  const r = m.findReference(KTZ, "סימן כח סעיף ב");
+  assert.deepEqual([r.match, r.matched_title, r.page], ["section_start", "חושן משפט כח ב", 95]);
+  // Mishna Berura has "סימן א": the title match stays as before (IT-781).
+  assert.equal(m.findReference(MB, "סימן א").match, "exact");
+  assert.equal(m.findReference(MB, "פרק ט").found, false, "no title ends in ט");
+  assert.equal(m.findReference(KTZ, "כח").match, "suffix", "a bare number is matched by the existing tiers");
+  assert.equal(m.findReference(KTZ, "תשובה כח").found, false, "no section word");
+  assert.equal(m.sectionRef("סימן משפט"), null, "the rest must be a number");
+  assert.deepEqual(m.sectionRef("הלכה ג"), { word: "הלכה", value: ["ג"] });
+});
+
+test("IT-889 isHebNum: Hebrew numbers and digits; words are not numbers", () => {
+  for (const t of ["א", "כח", "קכג", "טו", "טז", "תשמז", "12"]) assert.equal(m.isHebNum(t), true, t);
+  for (const t of ["משפט", "אב", "חושן", "סימן", "abc", ""]) assert.equal(m.isHebNum(t), false, t);
+});
+
+test("IT-889 same_title_elsewhere: a title that the index has three times -> the other two, with their pages", () => {
+  const book = { refs: [["רמז א", 10, 1], ["רמז ב", 12, 1], ["רמז א", 40, 1], ["רמז ב", 44, 1], ["רמז ב", 80, 1], ["רמז ב", 80, 1]],
+    pages: Array.from({ length: 100 }, (_, i) => [i + 1, `P${i + 1}`]) };
+  const r = m.findReference(book, "רמז ב");
+  assert.deepEqual([r.page, r.match], [12, "exact"]);
+  assert.equal(r.same_title_count, 3, "the same title twice on one page counts once");
+  assert.deepEqual(r.same_title_elsewhere, [{ title: "רמז ב", type: 1, page: 44, page_label: "P44" }, { title: "רמז ב", type: 1, page: 80, page_label: "P80" }]);
+  const once = m.findReference(MB, "סימן ב");
+  assert.equal(once.same_title_elsewhere, undefined);
+  assert.equal(once.same_title_count, undefined);
+  // Up to 3.
+  const many = { refs: Array.from({ length: 6 }, (_, i) => ["פרק א", 10 * (i + 1), 1]), pages: book.pages };
+  assert.equal(m.findReference(many, "פרק א").same_title_elsewhere.length, 3);
+  assert.equal(m.findReference(many, "פרק א").same_title_count, 6);
+});

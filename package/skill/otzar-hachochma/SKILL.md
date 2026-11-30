@@ -15,6 +15,7 @@ Otzar HaChochma is a licensed desktop library of scanned Torah books. The `otzar
    - If it says **the Otzar HaChochma data disk is not connected**, tell the user to connect the Otzar disk, then try again. Do not retry before that.
    - If it says **Otzar HaChochma is stuck** (opened but not answering), relay the message: check that the disk is connected, close Otzar if it shows a message, and restart the PC if Otzar cannot be closed. Do not retry in a loop.
    - Read every `warnings` entry and tell the user about it in one line. A version warning means a newer Otzar than the one the tool was tested with; tools may still work.
+   - `status` also returns `server_version` and `tools`, the list of tools this server has. Use only those.
 2. Once per working day, or when results look too few, call `status` with `coverage_check: true`. It runs a control search (`שבת`).
    - If `coverage.ok` is false, tell the user that Otzar's search covers too few books even on the whole library (the control search never uses the scope selected in Otzar). Suggest installing the latest Otzar update. Do not tell them to change Otzar's search scope or run Otzar as administrator; neither is the fix.
    - Until it is fixed, say clearly that search results are incomplete.
@@ -31,7 +32,7 @@ When the question is about a known book or set, the fastest order is: `find_book
 2. `search_hits` with a `book_id` from those results: the pages where the query matched (`page` = position in the book, `page_label` = the printed page or daf), with snippets. The hit words are marked «like this».
    - To search inside one book or one set only, pass `book_ids` to `search` (up to 200 ids, e.g. the `volume_ids` from `find_book`). It is faster and keeps the results to that book. It is still visible in Otzar's search panel, like any search.
    - `get_hit_context` with a `book_id` from the results gives each hit with only the words around it (`window`, default 15). Use it to judge hits before reading whole pages; page through with `offset`.
-3. `get_page_text` for the full OCR text of a page, and `get_page_image` to see the page itself. Look at the image whenever the exact wording matters: OCR has mistakes, misses vocalization and abbreviations, and mixes columns.
+3. `get_page_text` for the full OCR text of a page, and `get_page_image` to see the page itself. Look at the image whenever the exact wording matters: OCR has mistakes, misses vocalization and abbreviations, and mixes columns. To check a quote, ask for a crop around it (`text`, see "Page images" below), not the whole page.
 4. `book_info` for the bibliographic details to cite: name, volume, author, place and year.
 
 ## Finding a specific book (checking a citation)
@@ -42,7 +43,10 @@ When the user gives a citation (book, volume, siman or page), do not search the 
    - Two spaces between the name and the reference (`משנה ברורה  סימן א`) return `reference_part`, ready for `go_to_reference`.
    - Column search: `|ספר:משנה ברורה&מחבר:כהן|` (also `מקום:` and `שנה:` with a range).
    - If `find_book` says **Otzar's book-name search failed in this Otzar version**, it does not work on this PC yet. Use `search` with the book's name instead (the results list each book's `book_id`), and ask the user to send the message, or the output of `otzar-mcp.exe doctor --find-book "<book name>"`, to the developer.
-2. `go_to_reference` with the `book_id` and the reference: `סימן קכג`, `הלכות תשובה ג א`, `ב א` or `דף יג.` for Shas. It reads Otzar's own index (ציונים), so it finds the page where a siman starts even when the scan does not show the number. It returns `page`, `page_label`, `match` (how sure: `exact`, `suffix`, `whole_words`, `substring`) and `next_reference` (where the next one starts, so you know where this one ends). Check the `matched_title` before you rely on a `substring` match.
+2. `go_to_reference` with the `book_id` and the reference: `סימן קכג`, `הלכות תשובה ג א`, `ב א` or `דף יג.` for Shas. It reads Otzar's own index (ציונים), so it finds the page where a siman starts even when the scan does not show the number. It returns `page`, `page_label`, `match` (how sure: `exact`, `suffix`, `whole_words`, `substring`, `section_start`) and `next_reference` (where the next one starts, so you know where this one ends). Check the `matched_title` before you rely on a `substring` match.
+   - **Always read `first_words`**: the first OCR words of that page. If they do not look like the start of what you asked for, the index or the match is off: look at `candidates`, or call `list_references`.
+   - `match: "section_start"`: no index title was the reference, so the tool took the first entry whose title ends in that number (for `סימן כח`, `חושן משפט כח א`). Read the `note`, check `first_words`, and say which entry you used.
+   - `same_title_elsewhere`: the index has the same title on other pages too (up to 3 are listed, each with its `first_words`). Pick the one whose first words fit the context; do not assume the first one.
 3. `get_page_text` or `get_page_image` with that `page`.
 4. If `go_to_reference` or `list_references` says it **could not read the index** of the book, they do not work on this Otzar version yet. Use `get_page_text` with `page_label`, or `search` with `book_ids`, and ask the user to send the message (or the output of `otzar-mcp.exe doctor --book <id>`) to the developer.
    If `go_to_reference` finds nothing, call `list_references` with a short `filter` (one word of the reference) to see how this book names its sections. Many books have no index at all; then use `page_label`.
@@ -53,7 +57,8 @@ If a volume still does not appear, it may be listed under another title or spell
 ## Saving tokens
 
 - Search with **two or three distinctive words**, not a whole sentence. Without symbols, every word must appear in exactly the typed form and near the others. One OCR error or one different word gives zero results. If a long query returns 0, drop words before deciding the text is not there.
-- Judge hits with `get_hit_context` (about 50 tokens per hit) or the snippets of `search_hits`. Read a page with `get_page_text` only when that is not enough, and pass `max_words` to read only the start of a long page.
+- Judge hits with `get_hit_context` (about 50 tokens per hit) or the snippets of `search_hits`. Read a page with `get_page_text` only when that is not enough, and pass `max_words` to read only the start of a long page: the tool then reads only the 200-word windows it needs, which is many times faster on a long page.
+- Ask `get_page_image` for a crop, not a whole page (see "Page images").
 - Use `search_hits` with `snippets: false` and a small `max_pages` when you only need to know on which pages a book matches.
 - Ask `search` for a small `limit` (5 to 10 books) unless the user needs the full list.
 - In responsa and other books cited by siman, the scanned text often does not show the siman number. Use `go_to_reference` to find the page where the siman starts, and say which page label you verified.
@@ -61,6 +66,20 @@ If a volume still does not appear, it may be listed under another title or spell
 `search_hits` works on the **current** search. If the user or another call ran a different search in the meantime, run `search` again.
 
 The search runs in Otzar's own search panel, so the user sees each search there, it replaces what they had there, and Otzar adds it to its search history. Tell the user this before running many searches while they work in Otzar. A search limited with `book_ids` appears in Otzar's search history without its text (an Otzar quirk); this is harmless. If Otzar is busy with another search, the tool waits for it to finish first. If the user starts another search while the tool's search runs, the tool reports an error instead of returning the wrong results: just run it again.
+
+## Page images
+
+Whole-page images of large prints (Vilna Shas, big old books) are large, and fetching them is what most often made the connection to the PC drop. So:
+
+- Ask for a crop. Give only one of:
+  - `text`: a few words of the page, as they appear in its OCR text (`get_page_text` or `get_hit_context`). Only the band of lines around them comes back. Two to five distinctive words work best.
+  - `part`: `top` (0-40%), `middle` (30-70%) or `bottom` (60-100%) of the page.
+  - `y_from_pct` / `y_to_pct`: a band by percent of the page height, for example to widen a `text` crop using the `crop.y_from_pct` / `crop.y_to_pct` it returned.
+- JPEG is the default and is about half the size of PNG. Use `format: "png"` only when fine detail matters.
+- The result has `page_px` (the whole page's size), `bytes` and `crop`:
+  - `crop.phrase_found: false`: the words are not in the page's OCR text, and no image was sent. Try fewer or other words, or `part`.
+  - `crop.located_by: "word_order"` with `approximate: true`: the place was estimated, so the band may be off by a few lines. Widen it with `y_from_pct` / `y_to_pct` if the passage is cut.
+- Ask for one image at a time, and only the pages you need. If the connection drops, call `status`, then go on with crops.
 
 ## Citing
 
