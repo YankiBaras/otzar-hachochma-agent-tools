@@ -39,6 +39,7 @@ namespace ResponsaMcp
             WindowTests();     // IT-892
             QuotaTests();      // IT-933
             PageTests();       // IT-933
+            ReviewFixTests();  // IT-937
             FollowupTests(samples);   // IT-934
             Check(Ui.FixBidi("(תלמוד ירושלמי (וילנא") == "תלמוד ירושלמי (וילנא)", "FixBidi visual parenthesis");
             Check(Ui.FixBidi("תלמוד בבלי") == "תלמוד בבלי", "FixBidi plain");
@@ -68,12 +69,12 @@ namespace ResponsaMcp
             Check(SaveParse.MergePages(new[] { stars }, out title, out title) == "", "empty text: a page of asterisks merges to nothing (then refused)");
             // with the pilot's blocked counter: a quota error that says so
             var blocked = SaveQuota.Parse("[FileSavingParams]\r\nReport=" + PilotBlocked + "\r\n", today);
-            Check(blocked.Blocked && blocked.Used == 323155 + 11511 + 116529 + 11168 + 224618 && blocked.Report()["frees_on"].ToString() == "2026-12-06",
+            Check(blocked.Blocked && blocked.Used == 323155 + 11511 + 116529 + 11168 + 224618 && !blocked.Report().ContainsKey("frees_on") && blocked.Note.Contains("reinstalling") && blocked.Note.Contains("2.4"),
                 "pilot's value on 30.11: blocked by the 99 entry, 686,981 in 24-30.11 (" + blocked.State + " " + blocked.Used + ")");
             var before = SaveQuota.Parse("[FileSavingParams]\r\nReport=" + PilotBlocked.Replace("991126800000,", "") + "\r\n", new DateTime(2026, 11, 29));
             Check(before.Blocked && before.Used == 803097, "pilot's value on 29.11 without the 99 entry: 803,097 is over 800,000, blocked (" + before.Used + ")");
             var e1 = Tools.EmptySave("בבלי ברכות ב א", blocked);
-            Check(e1 is QuotaError && e1.Message.Contains("saved no text") && e1.Message.Contains("used up") && e1.Message.Contains("2026-12-06"), "empty text + blocked counter: a QuotaError naming the quota (" + e1.Message + ")");
+            Check(e1 is QuotaError && e1.Message.Contains("saved no text") && e1.Message.Contains("used up") && e1.Message.Contains("reinstalling") && !e1.Message.Contains("2026-12"), "empty text + blocked counter: a QuotaError naming the quota (" + e1.Message + ")");
             var ok = SaveQuota.Parse("[FileSavingParams]\r\nReport=3011261457,\r\n", today);
             var e2 = Tools.EmptySave("בבלי ברכות ב א", ok);
             Check(!(e2 is QuotaError) && e2.Message.Contains("saved no text") && e2.Message.Contains("430") && e2.Message.Contains("1,457 of 800,000") && e2.Message.Contains("doctor --no-text"),
@@ -173,15 +174,18 @@ namespace ResponsaMcp
             string stuck = Tools.More(false, false, false, 2600, 5000, true);
             Check(stuck.Contains("stopped scrolling") && stuck.Contains("will not get more") && !stuck.Contains("ask for more"), "paging: a stuck view's `more` does not ask for a larger max_chars (" + stuck + ")");
 
-            // 12 (finding 11): a block entry counts only for the month and year of a day in the window
+            // 12 (finding 11), reversed by IT-937 (item 14): the block lasts until a reinstall, so any block entry reads
+            // as blocked. One of an earlier month only does not stop a save (OldBlockOnly); its note says it looks old.
             var pilot = SaveQuota.Parse("[FileSavingParams]\r\nReport=" + PilotBlocked + "\r\n", today);
-            Check(pilot.Blocked && pilot.BlockInWindow, "block month: the pilot's 991126 on 30.11 is in the window: blocked");
+            Check(pilot.Blocked && pilot.BlockInWindow && !pilot.OldBlockOnly && pilot.CheckSave(0) != null, "block month: the pilot's 991126 on 30.11 is in the window: blocked, saves stopped");
             var oldBlock = SaveQuota.Parse("[FileSavingParams]\r\nReport=991026800000,2911261000,\r\n", today);
-            Check(!oldBlock.Blocked && oldBlock.State == "ok" && oldBlock.BlockEntry && !oldBlock.BlockInWindow && oldBlock.Note.Contains("old block entry"),
-                "block month: an October block entry plus a save on 29.11 is not a block on 30.11 (" + oldBlock.State + ": " + oldBlock.Note + ")");
-            Check(SaveQuota.Parse("[FileSavingParams]\r\nReport=991125800000,2911261000,\r\n", today).State == "ok", "block month: November of another year is not this November");
+            Check(oldBlock.Blocked && oldBlock.State == "blocked" && oldBlock.BlockEntry && !oldBlock.BlockInWindow && oldBlock.OldBlockOnly
+                && oldBlock.Note.Contains("looks old") && oldBlock.Note.Contains("10/2026") && oldBlock.CheckSave(SaveQuota.FirstPageEstimate) == null && oldBlock.Warning() != null,
+                "block month (IT-937 item 14): an October block entry plus a save on 29.11 reads as blocked on 30.11, noted as old, and a save is still tried (" + oldBlock.State + ": " + oldBlock.Note + ")");
+            Check(SaveQuota.Parse("[FileSavingParams]\r\nReport=991125800000,2911261000,\r\n", today).State == "blocked", "block month (IT-937): November of another year still reads as blocked");
             Check(SaveQuota.Parse("[FileSavingParams]\r\nReport=991126800000,0112261000,\r\n", new DateTime(2026, 12, 3)).Blocked, "block month: on 3.12 the window (27.11-3.12) still has November: blocked");
-            Check(!SaveQuota.Parse("[FileSavingParams]\r\nReport=991126800000,0712261000,\r\n", new DateTime(2026, 12, 8)).Blocked, "block month: on 8.12 the window (2-8.12) has no November: not blocked");
+            var dec8 = SaveQuota.Parse("[FileSavingParams]\r\nReport=991126800000,0712261000,\r\n", new DateTime(2026, 12, 8));
+            Check(dec8.Blocked && dec8.OldBlockOnly && !dec8.Report().ContainsKey("frees_on"), "block month (IT-937): on 8.12 November's entry still reads as blocked, with no date it frees");
             Check(SaveQuota.BlockMonthInWindow(12, 2025, new DateTime(2026, 1, 3)) && !SaveQuota.BlockMonthInWindow(12, 2025, new DateTime(2026, 1, 8)), "block month: the window crosses a year");
 
             // 13 (finding 6): too many results and a query error are not 'no results'
@@ -237,11 +241,12 @@ namespace ResponsaMcp
             q = SaveQuota.Parse(Ini("2511263000,2811265000,991126800000"), today);
             Check(q.State == "blocked" && q.Blocked && q.BlockEntry && q.Limit == 800000, "quota: 99MMYY800000 with recent saves is 'blocked'");
             why = q.CheckSave(0);
-            Check(why != null && why.Contains("used up") && why.Contains("2026-12-05") && why.Contains("user's own"), "quota: blocked refuses every save, frees when the newest day (28.11) leaves the window (" + why + ")");
-            Check(q.Report()["frees_on"].ToString() == "2026-12-05" && (bool)q.Report()["blocked"], "quota: status shows blocked and the date");
+            Check(why != null && why.Contains("used up") && why.Contains("reinstalling") && !why.Contains("2026-12") && why.Contains("user's own"),
+                "quota (IT-937 item 14): blocked refuses every save, says only a reinstall lifts the block, and gives no date (" + why + ")");
+            Check(!q.Report().ContainsKey("frees_on") && (bool)q.Report()["blocked"], "quota: status shows blocked, with no date");
             Check(SaveQuota.Parse(Ini("991126750000,2911261000"), today).Limit == 750000, "quota: the block entry's amount is the limit it names");
             q = SaveQuota.Parse(Ini("0111269000,991026800000"), today);
-            Check(q.State == "ok" && !q.Blocked && q.Note.Contains("block entry"), "quota: an old block entry with no recent saves does not block on a guess");
+            Check(q.State == "blocked" && q.Blocked && q.OldBlockOnly && q.Note.Contains("looks old"), "quota (IT-937 item 14): an old block entry with no recent saves reads as blocked, noted as old");
             Check(SaveQuota.Parse(Ini("2911269000000"), today).State == "blocked", "quota: a counter already over the limit is 'blocked'");
             // unknown formats: reported, never blocking, never guessed
             foreach (var bad in new[] { "abc", "30112", "3013261000", "3202261000", "991326800000", "30-11-26 1000", "3011261000;2911261000" })
@@ -256,13 +261,13 @@ namespace ResponsaMcp
             Directory.CreateDirectory(dir);
             try
             {
-                Check(SaveQuota.Read(dir).State == "unreadable", "quota: no Responsa.ini is 'unreadable', not an error");
+                Check(SaveQuota.Read(dir, 34).State == "unreadable", "quota: no Responsa.ini is 'unreadable', not an error");
                 string ini = Path.Combine(dir, "Responsa.ini");
                 File.WriteAllText(ini, Ini(today.ToString("ddMMyy") + "1457,"), Encoding.Unicode);   // UTF-16 LE with BOM, as 29 writes it
                 byte[] before = File.ReadAllBytes(ini); var t0 = File.GetLastWriteTimeUtc(ini);
                 using (new FileStream(ini, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))   // Responsa holding it open
                 {
-                    var r = SaveQuota.Read(dir);
+                    var r = SaveQuota.Read(dir, 34);
                     Check(r.State == "ok" && r.Used == 1457, "quota: reads the UTF-16 ini while another process has it open for writing (" + r.State + ")");
                 }
                 Check(File.ReadAllBytes(ini).SequenceEqual(before) && File.GetLastWriteTimeUtc(ini) == t0, "quota: Responsa.ini is not changed by reading it");
@@ -272,11 +277,40 @@ namespace ResponsaMcp
             Check(SaveQuota.Is430("Responsa did not save: תקלה פנימית מס' 430"), "430: the pilot's message");
             Check(!SaveQuota.Is430("Responsa did not save: תקלה פנימית מס' 4301") && !SaveQuota.Is430("found 430 results") && !SaveQuota.Is430(null), "430: other numbers and texts are not it");
             string ex = SaveQuota.Parse(Ini("2911269000,991126800000"), today).Explain430("תקלה פנימית מס' 430");
-            Check(ex.Contains("weekly text-save quota") && ex.Contains("user's own") && ex.Contains("2026-12-06") && ex.Contains("never changes") && ex.Contains("430"),
-                "430: explained with the quota, the user's own saving, and the date (" + ex + ")");
+            Check(ex.Contains("text-save quota") && ex.Contains("user's own") && ex.Contains("reinstalling") && ex.Contains("2.4") && !ex.Contains("2026-12") && ex.Contains("never changes") && ex.Contains("430"),
+                "430 (IT-937 item 14): explained with the quota, the user's own saving, the official reason and remedy, no date (" + ex + ")");
+            // IT-937 (item 15): the limit per version. 800,000 measured on 34; any other version: the official 200,000, not confirmed there
+            var v29 = SaveQuota.Parse(Ini("3011261457,"), today, 29);
+            Check(v29.Limit == 200000 && v29.LimitEstimated && (bool)v29.Report()["limit_is_estimate"] && v29.Note.Contains("official") && v29.Note.Contains("2.4")
+                && v29.Note.Contains("800,000") && v29.UsedText().Contains("official limit"),
+                "limit: Responsa 29 uses the official 200,000, limit_is_estimate, and the note cites the official source (" + v29.Note + ")");
+            var v34 = SaveQuota.Parse(Ini("3011261457,"), today, 34);
+            Check(v34.Limit == 800000 && !v34.LimitEstimated && !v34.Report().ContainsKey("limit_is_estimate"), "limit: Responsa 34 uses its measured 800,000");
+            Check(SaveQuota.Parse(Ini("3011261457,"), today, 0).LimitEstimated && SaveQuota.Parse(Ini("3011261457,"), today, 31).Limit == 200000, "limit: an unknown or other version uses the official figure");
+            Check(SaveQuota.Parse(Ini("2911261000,991126800000"), today, 29).Limit == 800000 && !SaveQuota.Parse(Ini("2911261000,991126800000"), today, 29).LimitEstimated,
+                "limit: a block entry's amount is this Responsa's own limit, not an estimate");
+            Check(SaveQuota.Parse(Ini("301126150000,"), today, 29).State == "near", "limit: 150,000 on 29 is 'near' (75% of 200,000)");
+            string stop29 = SaveQuota.Parse(Ini("301126190000,"), today, 29).CheckSave(15000);
+            Check(stop29 != null && stop29.Contains("200,000 (the Responsa Project's official limit)") && SaveQuota.Parse(Ini("301126190000,"), today, 34).CheckSave(15000) == null,
+                "limit: 190,000 + 15,000 stops on 29 (official limit), not on 34 (" + stop29 + ")");
+            Check(SaveQuota.Parse(Ini("301126200000,"), today, 29).State == "near" && SaveQuota.Parse(Ini("301126200000,"), today, 29).CheckSave(0) != null,
+                "limit: at the official limit with no block entry on this version: 'near', not 'blocked' (no block known), and saves stop");
             Check(SaveQuota.Parse(Ini("x"), today).Explain430("430").Contains("quota is used up"), "430: explained even when the counter is not understood");
             // the ToolDefs default is small
             Check(Tools.DefaultTextChars <= 6000, "open_text: the default max_chars is small");
+        }
+
+        /// <summary>IT-937: offline parts of the review fixes (the rest needs a live Responsa).</summary>
+        static void ReviewFixTests()
+        {
+            Check(Ui.IsSavedBox("הקובץ נשמר") && Ui.IsSavedBox("הקובץ נשמר בהצלחה") && !Ui.IsSavedBox("לא נמצאה כל תוצאה!") && !Ui.IsSavedBox(null),
+                "late boxes: a 'saved' box is recognized, 'no result' is not (finding 2)");
+            Check(Ui.MessageNotIdle >= 10, "search: while Responsa looks busy, a message ends a search only after a long wait (finding 2)");
+            // finding 1: a process is opened for reading only; one that cannot be opened is listed, not dropped
+            IntPtr me = Proc.OpenQuery(System.Diagnostics.Process.GetCurrentProcess().Id);
+            Check(me != IntPtr.Zero && Proc.CreationTime(me) == Proc.Self(), "processes: OpenQuery reads a process without asking to terminate it (finding 1)");
+            if (me != IntPtr.Zero) Native.CloseHandle(me);
+            Check(Proc.OpenQuery(4) == IntPtr.Zero, "processes: the System process cannot be opened by a normal user (the case ResponsaProcesses lists as Unreadable)");
         }
 
         /// <summary>A "חלון" save as Responsa 29 writes it: header with the part shown, '=' line, body, closing '*' line.</summary>
@@ -303,6 +337,20 @@ namespace ResponsaMcp
             Check(SaveParse.Overlap("aaaa 123456789012", "123456789012 bbb") == 12, "pages: an overlap of MinOverlap is found; the rest starts after it");
             Check(SaveParse.Overlap("x שורה אחת ארוכה\nשורה", "שורה אחת ארוכה שורה שנייה") == "שורה אחת ארוכה שורה".Length, "pages: a line break and a space are the same in an overlap");
             Check(SaveParse.Clean("a \r\n\r\n\r\n\r\nb\r\n\r\n") == "a\n\nb", "pages: runs of empty lines are kept as one");
+            // IT-937 (finding 10): the review's example: a page ending "...שאמר רבי יוחנן" and the next starting "אמר רבי יוחנן"
+            string a10 = "תחילת הדף.\nוכן הוא בגמרא שאמר רבי יוחנן", b10 = "אמר רבי יוחנן משום רבי שמעון בן יוחי, וכו'.";
+            Check(SaveParse.Overlap(a10, b10) == -1, "pages: an overlap that starts inside a word of the last page is not one (IT-937 finding 10)");
+            Check(SaveParse.MergePages(new[] { Page("x", a10), Page("x", b10) }, out f, out l) == a10 + "\n" + b10, "pages: such pages are joined whole, nothing dropped");
+            Check(SaveParse.Overlap("שורה ראשונה ארוכה מאוד בעמוד", "בעמודים הבאים יש עוד הרבה מאוד") == -1, "pages: an overlap that ends inside a word of the next page is not one");
+            // the measured case (IT-933 spike, default window size): the repeat starts inside a paragraph, at a word
+            string rep10 = "והשורה המוצגת האחרונה שלה חוזרת בעמוד הבא";
+            Check(SaveParse.Overlap("א\nפסקה ארוכה שנשמרת כשורה אחת, " + rep10, rep10 + "\nהמשך") == rep10.Length,
+                "pages: a repeat from a word inside a paragraph (as measured) is still found");
+            // a short last line repeated whole (a heading of under MinOverlap characters) is kept once
+            m = SaveParse.MergePages(new[] { Page("x", "טקסט הסעיף הקודם, ארוך דיו.\r\n\r\nסעיף ח \r\n"), Page("x", "סעיף ח \r\nטקסט סעיף ח.\r\n") }, out f, out l);
+            Check(m == "טקסט הסעיף הקודם, ארוך דיו.\n\nסעיף ח\nטקסט סעיף ח.", "pages: a short last line the next page repeats is kept once (" + m.Replace("\n", " | ") + ")");
+            Check(SaveParse.Overlap("שורה\nא", "א ב ג") == -1, "pages: a short overlap that does not end at a line end of the next page is not one");
+            Check(SaveParse.Overlap("שורה ב", "ב\nג") == -1, "pages: a short overlap that does not start at a line start of the last page is not one");
             // pages or all: measured on 29, שו"ע או"ח רסג maximized: 2,659 chars a page, 29 lines a page, Max 33
             int pages; long total;
             string plan = SaveParse.PlanRest(2659, 29, 0, 33, 5000, 1, 10, out pages, out total);
@@ -1108,7 +1156,18 @@ o\such\RESPONSA.exe");
             string leak = SaveParse.CheckRange(Saved(1, 2, 3, 4, 5), 3, 3);
             Check(leak != null && leak.Contains("3-3") && leak.Contains("1,2,3,4,5"), "range: marks left from an earlier save fail (" + leak + ")");
             Check(SaveParse.CheckRange(Saved(1, 2, 3, 5, 6), 5, 6) != null, "range: extra results before the range fail");
-            Check(SaveParse.CheckRange(Saved(3, 4, 7), 3, 4) != null, "range: extra result after the range fails");
+            // IT-937 (finding 5): only the next number starts a result, so a line " 7.  ..." after result 4 is snippet text.
+            // A result line and a snippet line that looks like one cannot be told apart; an extra mark after the range
+            // is kept out by ApplyRange (every mark removed first, the range read back), not by the parse.
+            var extra = Saved(3, 4, 7);
+            Check(extra.Count == 2 && extra[1].Number == 4 && extra[1].Snippet.Contains("7.  ספר 7") && SaveParse.CheckRange(extra, 3, 4) == null,
+                "range: an out-of-sequence number after the last result is snippet text (IT-937 finding 5)");
+            string q5;
+            var snip = SaveParse.ParseResults("החיפוש : x\r\n=====\r\n\r\n 1.  ספר א\r\nקטע.\r\n 57.  שורה בקטע שנראית כמו תוצאה\r\n 2.  ספר ב\r\nקטע ב.\r\n", out q5);
+            Check(snip.Count == 2 && snip[0].Number == 1 && snip[1].Number == 2 && snip[0].Snippet.Contains("57.") && SaveParse.CheckRange(snip, 1, 2) == null,
+                "range: a snippet line ' 57.  text' is not a result, and the page passes CheckRange (IT-937 finding 5)");
+            var low = SaveParse.ParseResults("החיפוש : x\r\n=====\r\n 5.  ספר ה\r\n 3.  שורה בקטע\r\n 6.  ספר ו\r\n", out q5);
+            Check(low.Count == 2 && low[0].Snippet.Contains("3.") && low[1].Number == 6, "range: a smaller number inside a snippet is snippet text");
             Check(SaveParse.CheckRange(Saved(4, 5), 3, 4) != null, "range: shifted by one fails");
             Check(SaveParse.CheckRange(Saved(3), 3, 4) != null, "range: a missing result fails");
             Check(SaveParse.CheckRange(Saved(3, 5), 3, 4) != null, "range: a gap fails even with the right count");

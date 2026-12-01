@@ -94,13 +94,46 @@ namespace ResponsaMcp
             IntPtr env = Marshal.StringToHGlobalUni(ResponsaEnv.Block(ResponsaEnv.Get().Vars));
             try
             {
-                if (!Native.CreateProcess(exe, "\"" + exe + "\"", IntPtr.Zero, IntPtr.Zero, false, Native.CREATE_UNICODE_ENVIRONMENT, env, workDir, ref si, out pi))
+                // IT-937 (finding 4): started suspended, so it is in the Job object before it runs a single instruction
+                if (!Native.CreateProcess(exe, "\"" + exe + "\"", IntPtr.Zero, IntPtr.Zero, false, Native.CREATE_UNICODE_ENVIRONMENT | Native.CREATE_SUSPENDED, env, workDir, ref si, out pi))
                     throw new ToolError("cannot start Responsa (error " + Marshal.GetLastWin32Error() + ")");
             }
             finally { Marshal.FreeHGlobal(env); }
+            JobNote = Join(pi.hProcess);
+            Native.ResumeThread(pi.hThread);
             Native.CloseHandle(pi.hThread);
             pid = pi.dwProcessId;
             return pi.hProcess;
+        }
+
+        /// <summary>
+        /// IT-937 (finding 4): one Job object per server, with kill-on-close. Its only handle is this server's and is never
+        /// closed, so when the server ends in any way (also killed hard), Windows closes it and ends the server's
+        /// Responsa with it, as TerminateProcess does: no exit save, no orphan left to write the workspace file.
+        /// If the job cannot be used, Responsa still starts; its record (Instance.ToolInstances) still marks it as the
+        /// tool's, and the next server ends it (CleanupOrphans).
+        /// </summary>
+        static IntPtr job = IntPtr.Zero;
+        /// <summary>IT-937: whether the last instance is in the job, for the start-up log.</summary>
+        public static string JobNote;
+        static string Join(IntPtr process)
+        {
+            if (job == IntPtr.Zero)
+            {
+                IntPtr j = Native.CreateJobObject(IntPtr.Zero, null);
+                if (j == IntPtr.Zero) return "not in a job object (CreateJobObject error " + Marshal.GetLastWin32Error() + "); it is ended at the next server start if this server dies";
+                var info = new Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+                info.BasicLimitInformation.LimitFlags = Native.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if (!Native.SetInformationJobObject(j, Native.JobObjectExtendedLimitInformation, ref info, Marshal.SizeOf(info)))
+                {
+                    int err = Marshal.GetLastWin32Error(); Native.CloseHandle(j);
+                    return "not in a job object (SetInformationJobObject error " + err + "); it is ended at the next server start if this server dies";
+                }
+                job = j;
+            }
+            if (!Native.AssignProcessToJobObject(job, process))
+                return "not in a job object (AssignProcessToJobObject error " + Marshal.GetLastWin32Error() + "); it is ended at the next server start if this server dies";
+            return "in a job object that ends it with this server";
         }
 
         /// <summary>Ends the worker thread and closes the private desktop (it is destroyed once no process uses it).</summary>

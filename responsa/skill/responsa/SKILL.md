@@ -25,7 +25,11 @@ Keep extraction small and to the point of the question. Don't page through whole
 
 ## Responsa's weekly save quota (`open_text`)
 
-Responsa counts every text the tool saves to read it, per PC, over 7 days. Above about 800,000 Responsa blocks **all** text saving on the PC for days, the user's own saves in their own Responsa included (its "internal error 430"). Searches and `get_results` are not counted.
+Responsa counts every text the tool saves to read it, per PC, over 7 days. Above its limit Responsa blocks **all** text saving on the PC, the user's own saves in their own Responsa included (its "internal error 430"). The Responsa Project states that the limit protects copyright (license clause 2.4 bars "massive" copying or saving of texts), that it is 200,000 characters per rolling 7 days, and that the block is lifted only by reinstalling Responsa. Searches and `get_results` are not counted.
+
+The tool uses the official 200,000 on every version, except Responsa 34, where 800,000 was measured. When no block entry confirms the figure on this version, `save_quota` has `limit_is_estimate: true`.
+
+**Use it for focused reading, per question:** read the few passages that answer the user's question. Never use `open_text` to copy or collect texts in bulk.
 
 - **Prefer snippets.** Answer from `search` and `get_results` snippets when they are enough. Open a text only when the question needs more of it.
 - **Ask for little.** `open_text` saves only the start of the text, page by page, up to `max_chars` (default 5,000, at least 500), at most 10 pages a call. Give a small `max_chars` (2,000–5,000) unless the whole unit is really needed. A short unit that `max_chars` covers is saved whole at once.
@@ -34,7 +38,7 @@ Responsa counts every text the tool saves to read it, per PC, over 7 days. Above
 - **Near the limit.** A `quota_warning` means the quota is 75% used or more. Tell the user, and open texts only when essential.
 - **`quota_stop`.** A reply with `quota_stop` saved some pages, then stopped because the next page could reach the quota (or Responsa refused it). The text is only the start (`truncated`), and its `more` says not to ask again. Use it, tell the user what `quota_stop` says, and do not call `open_text` again with a larger `max_chars`.
 - **No text is never a result.** When Responsa refuses a text save it may still write a file with only a line of asterisks and say "הקובץ נשמר". The tool never returns that as a text. With the quota blocked, the error says so (as below); otherwise the error says "Responsa saved no text". Do not retry; tell the user, and ask for the output of `responsa-mcp.exe doctor --no-text`.
-- **Stopped or blocked.** If `open_text` refuses because the quota could be reached, or Responsa says error 430, tell the user exactly what the message says: saving is blocked for their own Responsa too, until the date it gives. Do not retry `open_text`; keep using search snippets. `status` shows the quota (`save_quota`).
+- **Stopped or blocked.** If `open_text` refuses because the quota could be reached, or Responsa says error 430, tell the user exactly what the message says: saving is blocked for their own Responsa too. The block is permanent; the message names the official remedy (reinstalling Responsa). Mention no other remedy. Do not retry `open_text`; keep using search snippets. `status` shows the quota (`save_quota`).
 - **A view that cannot be paged.** If `open_text` says this Responsa version's text view could not be paged, nothing was saved. Use snippets instead. Only if the user needs that text, call `open_text` again with `save_whole_unit: true`: it saves the whole unit at once and counts all of it. Tell the user.
 - **Paging stopped.** If `more` says the text view stopped scrolling before the end, the rest cannot be saved; a larger `max_chars` will not help.
 - **Reports without using the quota.** When you ask the user for a report, ask for `responsa-mcp.exe doctor --no-text`. It runs every check except saving a text, so it adds nothing to the quota. Plain `doctor` saves one short text.
@@ -131,7 +135,7 @@ Rules:
 - **A start-up message about the disk:** the Responsa Disk-on-Key must be connected.
 - **"שגיאה מס' 15: לא ניתן לפתוח את הקובץ" (error 15), with a `hint`:** Responsa could not open a file. Seen when Responsa had no `TMP` variable (Claude Desktop does not pass it); the tool now completes the environment itself (`environment` in `status`). Do not retry more than once. Tell the user the `hint`: check the temp folder it names and the Responsa disk, and send the output of `responsa-mcp.exe doctor`.
 - **"the search did not finish"** or **"the Save As window did not open"**, ending with "Windows of the private instance: …": the tool met a window of this Responsa version that it does not know. The list names each window's title, type and buttons. Do not retry more than once. Ask the user to run `responsa-mcp.exe doctor` and send its output: its `windows:` line shows the same list.
-- **"weekly text-save quota" / error 430:** see "Responsa's weekly save quota" above. Do not retry; tell the user the date in the message.
+- **"weekly text-save quota" / error 430:** see "Responsa's weekly save quota" above. Do not retry; tell the user what the message says.
 - **"unknown search_id":** only the last 3 searches are kept, and none survive a restart. Search again.
 - `close_windows` cleans up the private instance if things look stuck.
 - **Automatic restart.** If an operation gets stuck (a search that does not finish within `timeout_sec`, a window that does not open), or Responsa shows an internal error or an unknown window, the tool restarts its private instance at once. The error message then ends with "The private Responsa instance was restarted; try again."

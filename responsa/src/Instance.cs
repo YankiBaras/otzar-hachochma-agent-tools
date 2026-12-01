@@ -226,6 +226,12 @@ namespace ResponsaMcp
             var tool = ToolInstances();
             return Proc.ResponsaProcesses().Count(p => !tool.Contains(p.Key + ":" + p.Value));
         }
+        /// <summary>
+        /// Instances of responsa-mcp servers, as "pid:creation time". IT-937 (finding 4): a recorded instance counts while
+        /// that very process is alive, also after its server died. Before, such an orphan counted as the editor's
+        /// Responsa, and its writes to the workspace file could be taken as the editor's. (The Job object in
+        /// UiThread.Launch normally ends it with its server; this covers a launch where the job could not be used.)
+        /// </summary>
         HashSet<string> ToolInstances()
         {
             var set = new HashSet<string>();
@@ -234,7 +240,7 @@ namespace ResponsaMcp
             foreach (var f in Directory.GetFiles(instancesDir, "*.txt"))
             {
                 var r = Record.Read(f);
-                if (r != null && Proc.IsSame(r.ServerPid, r.ServerStart)) set.Add(r.Pid + ":" + r.Created);
+                if (r != null && (Proc.IsSame(r.ServerPid, r.ServerStart) || Proc.IsSame(r.Pid, r.Created))) set.Add(r.Pid + ":" + r.Created);
             }
             return set;
         }
@@ -279,7 +285,8 @@ namespace ResponsaMcp
                     list.Add(id);
                     if (!handles.ContainsKey(id))
                     {
-                        IntPtr h = Proc.Open(p.Key);
+                        // IT-937 (finding 1): read access only; Unreadable (could not be opened) keeps no handle
+                        IntPtr h = p.Value == Proc.Unreadable ? IntPtr.Zero : Proc.OpenQuery(p.Key);
                         if (h != IntPtr.Zero && Proc.CreationTime(h) != p.Value) { Native.CloseHandle(h); h = IntPtr.Zero; }
                         handles[id] = h;
                     }
@@ -333,6 +340,7 @@ namespace ResponsaMcp
             int pid;
             hProc = ui.Launch(Install.Exe, Install.Dir, out pid);
             Pid = (uint)pid;
+            if (UiThread.JobNote != null) StartupLog.Add(UiThread.JobNote);   // IT-937 (finding 4)
             created = Proc.CreationTime(hProc);
             new Record { Pid = pid, Created = created, ServerPid = serverPid, ServerStart = serverStart, GuardId = id }.Write(RecordFile());
             watch = new Timer(delegate { try { guard.Tick(); } catch { } }, null, 1500, 1500);

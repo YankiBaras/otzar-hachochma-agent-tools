@@ -30,7 +30,7 @@ namespace ResponsaMcp
         /// <summary>True if pid is alive and is the process created at creationTime (same object checked and used).</summary>
         public static bool IsSame(int pid, long creationTime)
         {
-            IntPtr h = Open(pid);
+            IntPtr h = OpenQuery(pid);
             try { return Running(h) && CreationTime(h) == creationTime; }
             finally { if (h != IntPtr.Zero) Native.CloseHandle(h); }
         }
@@ -64,14 +64,35 @@ namespace ResponsaMcp
             finally { Native.CloseHandle(h); }
         }
 
-        /// <summary>(pid, creation time) of every running RESPONSA.exe.</summary>
+        /// <summary>
+        /// IT-937 (finding 1): opens pid only to read it and wait on it (query-limited + synchronize). Unlike Open, this
+        /// does not ask for PROCESS_TERMINATE, which a process running as administrator refuses to a normal user.
+        /// </summary>
+        public static IntPtr OpenQuery(int pid)
+        {
+            return Native.OpenProcess(Native.PROCESS_QUERY_LIMITED | Native.SYNCHRONIZE, false, (uint)pid);
+        }
+
+        /// <summary>Creation time recorded for a RESPONSA.exe that could not be opened (see ResponsaProcesses).</summary>
+        public const long Unreadable = -1;
+
+        /// <summary>
+        /// (pid, creation time) of every running RESPONSA.exe. IT-937 (finding 1): a RESPONSA.exe that cannot be opened
+        /// (run as administrator, or another user's in another session) is still listed, with creation time
+        /// Unreadable: it is never one of the tool's own instances (those are always opened), so the guard counts it as
+        /// the editor's Responsa, the safe side. Before, it was skipped and the guard took the workspace file as free.
+        /// </summary>
         public static List<KeyValuePair<int, long>> ResponsaProcesses()
         {
             var r = new List<KeyValuePair<int, long>>();
             foreach (var p in Process.GetProcessesByName("RESPONSA"))
             {
-                IntPtr h = Open(p.Id);
-                try { if (Running(h)) r.Add(new KeyValuePair<int, long>(p.Id, CreationTime(h))); }
+                IntPtr h = OpenQuery(p.Id);
+                try
+                {
+                    if (h == IntPtr.Zero) r.Add(new KeyValuePair<int, long>(p.Id, Unreadable));
+                    else if (Running(h)) r.Add(new KeyValuePair<int, long>(p.Id, CreationTime(h)));
+                }
                 finally { if (h != IntPtr.Zero) Native.CloseHandle(h); }
                 p.Dispose();
             }

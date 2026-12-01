@@ -70,10 +70,14 @@ namespace ResponsaMcp
                 if (query == null && line.StartsWith("החיפוש :")) { query = line.Substring("החיפוש :".Length).Trim(); continue; }
                 if (cur == null && (line.Trim().Length == 0 || Regex.IsMatch(line.Trim(), "^=+$"))) continue;
                 var m = ItemLine.Match(line);
-                if (m.Success && (cur == null || int.Parse(m.Groups[1].Value) > cur.Number))
+                // IT-937 (finding 5): after the first result, only the next number starts a result. A snippet line that
+                // looks like " 57.  text" was taken as a result before, and CheckRange then failed on every retry.
+                // A save that skips a number (1,2,3,5) therefore parses short, and CheckRange still refuses it.
+                int num;
+                if (m.Success && int.TryParse(m.Groups[1].Value, out num) && (cur == null || num == cur.Number + 1))
                 {
                     if (cur != null) { cur.Snippet = snippet.ToString().Trim(); items.Add(cur); }
-                    cur = new ResultItem { Number = int.Parse(m.Groups[1].Value), Source = m.Groups[2].Value.Trim() };
+                    cur = new ResultItem { Number = num, Source = m.Groups[2].Value.Trim() };
                     snippet.Length = 0;
                     continue;
                 }
@@ -129,21 +133,46 @@ namespace ResponsaMcp
             return string.Join("\n", lines.GetRange(start, end - start).ToArray());
         }
 
-        /// <summary>Overlaps shorter than this are not trusted (a short repeat is more likely chance than the same line).</summary>
+        /// <summary>Overlaps shorter than this are not trusted mid-line (a short repeat is more likely chance than the same line).</summary>
         public const int MinOverlap = 12;
 
         /// <summary>
-        /// IT-933: the longest end of `a` that `b` starts with (at least MinOverlap characters), compared with every run of
-        /// spaces and line breaks taken as one space; returns where in `b` the part after it starts, or -1 if none.
-        /// Whitespace is not compared because a page joins the last at a line break where the text has a space.
+        /// IT-933: the longest end of `a` that `b` starts with, compared with every run of spaces and line breaks taken as
+        /// one space; returns where in `b` the part after it starts, or -1 if none. Whitespace is not compared because a
+        /// page joins the last at a line break where the text has a space.
+        /// IT-937 (finding 10): the overlap must start at a word start in `a` and end at a word end in `b`, so a page
+        /// ending "...שאמר רבי יוחנן" no longer drops a next page's "אמר רבי יוחנן". It need not start at a line start:
+        /// Responsa saves a paragraph as one line, and the measured repeat at the default window size (120 chars, the
+        /// partly shown display line, IT-933 spike) starts inside a paragraph. MinOverlap applies to such an overlap. A
+        /// shorter one counts only as whole lines (a line start in `a` to a line end in `b`), so a short last line
+        /// (a heading such as "סעיף ח") that the next page repeats is kept once.
         /// </summary>
         public static int Overlap(string a, string b)
         {
-            List<int> bAt;
-            string na = Squeeze(a, out bAt), nb = Squeeze(b, out bAt);
-            for (int k = Math.Min(na.Length, nb.Length); k >= MinOverlap; k--)
-                if (string.CompareOrdinal(na, na.Length - k, nb, 0, k) == 0) return bAt[k - 1] + 1;
+            List<int> aAt, bAt;
+            string na = Squeeze(a, out aAt), nb = Squeeze(b, out bAt);
+            for (int k = Math.Min(na.Length, nb.Length); k >= 1; k--)
+            {
+                int s = na.Length - k;
+                if (string.CompareOrdinal(na, s, nb, 0, k) != 0) continue;
+                if (na[s] == ' ' || (s > 0 && na[s - 1] != ' ')) continue;          // starts inside a word of `a`
+                if (nb[k - 1] == ' ' || (k < nb.Length && nb[k] != ' ')) continue;   // ends inside a word of `b`
+                if (k < MinOverlap && !(LineBreakBefore(a, aAt[s]) && LineBreakAfter(b, bAt[k - 1]))) continue;
+                return bAt[k - 1] + 1;
+            }
             return -1;
+        }
+        /// <summary>IT-937: only whitespace between the start of `s` or a line break and position i.</summary>
+        static bool LineBreakBefore(string s, int i)
+        {
+            for (int j = i - 1; j >= 0; j--) { if (s[j] == '\n') return true; if (!char.IsWhiteSpace(s[j])) return false; }
+            return true;
+        }
+        /// <summary>IT-937: only whitespace between position i and a line break or the end of `s`.</summary>
+        static bool LineBreakAfter(string s, int i)
+        {
+            for (int j = i + 1; j < s.Length; j++) { if (s[j] == '\n') return true; if (!char.IsWhiteSpace(s[j])) return false; }
+            return true;
         }
         /// <summary>Whitespace runs as one space, the ends trimmed; `at[i]` is where character i came from.</summary>
         static string Squeeze(string s, out List<int> at)

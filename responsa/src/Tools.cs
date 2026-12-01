@@ -179,7 +179,7 @@ namespace ResponsaMcp
             r["data_folder"] = ins.DataDir;
             r["responsa_installs"] = ins.Report();   // IT-827
             r["environment"] = ResponsaEnv.Get().Report();   // IT-868: what RESPONSA.exe will be started with
-            r["save_quota"] = SaveQuota.Read(ins.DataDir).Report();   // IT-933: read only, before the instance starts
+            r["save_quota"] = SaveQuota.Read(ins.DataDir, ins.Major).Report();   // IT-933: read only, before the instance starts
             return r;
         }
 
@@ -422,7 +422,7 @@ namespace ResponsaMcp
         int pageLines = -1;
 
         /// <summary>IT-933: the quota as it is now, read only (Responsa.ini of the install in use).</summary>
-        SaveQuota Quota() { return SaveQuota.Read(inst.Install != null ? inst.Install.DataDir : Install.Find().DataDir); }
+        SaveQuota Quota() { var ins = inst.Install ?? Install.Find(); return SaveQuota.Read(ins.DataDir, ins.Major); }   // IT-937 (item 15): the limit of this version
 
         /// <summary>
         /// IT-933: Responsa counts every text save against a weekly quota (SaveQuota), and the whole text ("הכל") of a
@@ -466,14 +466,24 @@ namespace ResponsaMcp
                     if (why != null) throw new QuotaError(why);
                     string path = TempFile(); paths.Add(path);
                     string saved;
+                    // IT-937 (finding 12): the counter read again before a second round of the same save (Ui.SaveVia)
+                    Func<string> again = () => Quota().CheckSave(estimate);
                     try
                     {
                         saved = ui.Run(delegate ()
                         {
-                            return command == Ids.TextSaveAll ? Ui.SaveText((uint)pid, t.Window, path) : Ui.SaveTextWindow((uint)pid, t.Window, path);
+                            return command == Ids.TextSaveAll ? Ui.SaveText((uint)pid, t.Window, path, again) : Ui.SaveTextWindow((uint)pid, t.Window, path, again);
                         }, 150000);
                     }
                     catch (Responsa430Error e) { throw new QuotaError(Quota().Explain430(e.DialogText)); }   // IT-934 (finding 8)
+                    catch (QuotaError)
+                    {
+                        // IT-937 (finding 12): no second round; what the first one may have counted is still reported
+                        qNow = Quota();
+                        long d = before.Known && qNow.Known && qNow.Today == before.Today ? qNow.Used - before.Used : -1;
+                        if (d < 0) addedKnown = false; else added += d;
+                        throw;
+                    }
                     string content = SaveParse.ReadSaved(saved);
                     qNow = Quota();
                     long delta = before.Known && qNow.Known && qNow.Today == before.Today ? qNow.Used - before.Used : -1;

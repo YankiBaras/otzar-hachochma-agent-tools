@@ -118,6 +118,23 @@ namespace ResponsaMcp
             throw new FatalDialogError("unexpected Responsa window '" + Win.Text(d) + "': " + Win.DialogMessage(d));
         }
         /// <summary>
+        /// IT-937 (finding 2): Responsa's "saved" box ("הקובץ נשמר"), which can come late, after the save that caused it
+        /// has returned. It never ends or fails a later search or open_text.
+        /// </summary>
+        public static bool IsSavedBox(string message) { return (message ?? "").Contains("נשמר"); }
+
+        /// <summary>
+        /// IT-937 (findings 2 and 3): answers the message boxes an earlier call left (a late "הקובץ נשמר" or "לא נמצאה כל
+        /// תוצאה!"), as OpenChooser does, so a search or open_text never takes them as its own. An internal error or a box
+        /// without a known button still throws (Dismiss).
+        /// </summary>
+        static void ClearLateBoxes(uint pid)
+        {
+            foreach (var d in Win.Dialogs(pid))
+                if (!IsSearchDialog(d) && !IsIyun(d) && !IsChooser(d) && Win.Text(d).Length > 0 && SaveDialog.Find(d) == null) Dismiss(d);
+        }
+
+        /// <summary>
         /// IT-827: a control whose id was measured on Responsa 29. Missing on this version: a StuckError that names the
         /// version and the step (the instance is restarted), never an action on a window that is not there.
         /// </summary>
@@ -215,6 +232,9 @@ namespace ResponsaMcp
             public bool ByDatabaseWindow;   // IT-892: Responsa 33's results-by-database window was confirmed
         }
 
+        /// <summary>IT-937 (finding 2): seconds after a message at which a search ends even if Responsa never looks idle.</summary>
+        public const double MessageNotIdle = 20;
+
         public static SearchOutcome Search(uint pid, string query, int allDatabases, int timeoutSec)
         {
             var res = new SearchOutcome();
@@ -226,9 +246,11 @@ namespace ResponsaMcp
             Win.SetText(q, query);
             // IT-827: the query is read back before the search runs, so a field that did not take it never runs another query.
             if (Win.Text(q) != query) throw new StuckError(Version + ": the advanced search window did not take the query");
+            ClearLateBoxes(pid);   // IT-937 (finding 2): boxes of an earlier call are never this search's
             var sw = Stopwatch.StartNew();
             Win.Click(run);
             double messageAt = -1;
+            var idle = new IdleWatch(pid);
             IntPtr main = MainWindow(pid);
             while (sw.Elapsed.TotalSeconds < timeoutSec)
             {
@@ -243,6 +265,8 @@ namespace ResponsaMcp
                     if (IsSearchDialog(d) || IsIyun(d)) continue;
                     if (IsBreakdown(d)) { ReadBreakdown(d, res); Win.Press(d, 1); continue; }
                     string title = Win.Text(d), msg = Win.DialogMessage(d);
+                    // IT-937 (finding 2): a late "saved" box of an earlier save is answered, never this search's message
+                    if (IsSavedBox(msg)) { Dismiss(d); continue; }
                     res.Messages.Add((title.Length > 0 ? title + ": " : "") + msg);
                     Dismiss(d);
                     if (messageAt < 0) messageAt = sw.Elapsed.TotalSeconds;
@@ -271,8 +295,13 @@ namespace ResponsaMcp
                     }
                     break;
                 }
-                // a message (error, too many results, nothing found) and no results window: the search is over
-                if (messageAt >= 0 && sw.Elapsed.TotalSeconds - messageAt > 2.5 && nw.Count == 0) break;
+                // a message (error, too many results, nothing found) and no results window: the search is over.
+                // IT-937 (finding 2): only once Responsa is idle (IdleWatch, as a save waits): a box that came while the
+                // search still ran (an early note such as "מוגבל לספרים", or a late box of an earlier call) no longer
+                // ends a slow search with total 0, whose results window a later search could then take. A Responsa
+                // that never looks idle ends it MessageNotIdle s after the message, as before only later.
+                if (messageAt >= 0 && sw.Elapsed.TotalSeconds - messageAt > 2.5 && nw.Count == 0
+                    && (sw.Elapsed.TotalSeconds - messageAt > MessageNotIdle || idle.Idle())) break;
             }
             res.Seconds = Math.Round(sw.Elapsed.TotalSeconds, 1);
             // IT-892: what the instance shows, so the next unknown window is diagnosed from one error (or `doctor`)
@@ -604,7 +633,7 @@ namespace ResponsaMcp
             ApplyRange(pid, 1, total, Ids.RangeUnmark);
             ApplyRange(pid, from, to, Ids.RangeMark);
             if (Win.Send(MdiClient(pid), Native.WM_MDIGETACTIVE, 0, 0) != window) throw new StuckError("the Responsa results window is no longer the active one");
-            return SaveVia(pid, Ids.ResultsSaveCmd, path);
+            return SaveVia(pid, Ids.ResultsSaveCmd, path, null);   // results saves are not counted (IT-933)
         }
 
         /// <summary>
@@ -649,12 +678,12 @@ namespace ResponsaMcp
         /// IT-892: saves the whole text of an open_text window. As SaveResultRange does, the save is sent only while that
         /// window is the active one, so the Save command never goes to another window (e.g. one an earlier search left).
         /// </summary>
-        public static string SaveText(uint pid, IntPtr window, string path)
+        public static string SaveText(uint pid, IntPtr window, string path, Func<string> beforeRetry)
         {
             Activate(pid, window);
             if (Win.Send(MdiClient(pid), Native.WM_MDIGETACTIVE, 0, 0) != window)
                 throw new StuckError("the Responsa text window could not be made active. Windows of the private instance: " + DescribeWindows(pid));
-            return SaveVia(pid, Ids.TextSaveAllCmd, path);
+            return SaveVia(pid, Ids.TextSaveAllCmd, path, beforeRetry);
         }
 
         // ------------------------------------------------------------------ IT-933: saving a text page by page
@@ -703,12 +732,12 @@ namespace ResponsaMcp
         /// IT-933: saves only the part of the text the window shows ("שמור → חלון"). As SaveText does, only while that
         /// window is the active one.
         /// </summary>
-        public static string SaveTextWindow(uint pid, IntPtr window, string path)
+        public static string SaveTextWindow(uint pid, IntPtr window, string path, Func<string> beforeRetry)
         {
             Activate(pid, window);
             if (Win.Send(MdiClient(pid), Native.WM_MDIGETACTIVE, 0, 0) != window)
                 throw new StuckError("the Responsa text window could not be made active. Windows of the private instance: " + DescribeWindows(pid));
-            return SaveVia(pid, Ids.TextSaveWindowCmd, path);
+            return SaveVia(pid, Ids.TextSaveWindowCmd, path, beforeRetry);
         }
 
         /// <summary>
@@ -787,11 +816,11 @@ namespace ResponsaMcp
         }
 
         /// <summary>IT-934: SaveVia with the command found by its menu text (MenuCommands), its errors naming how.</summary>
-        public static string SaveVia(uint pid, MenuCommand command, string path)
+        public static string SaveVia(uint pid, MenuCommand command, string path, Func<string> beforeRetry)
         {
             // IT-934: the id by the active window's menu text, else the one measured on 29; errors name which
             var how = MenuCommands.Resolve(pid, command);
-            try { return SaveVia(pid, how.Id, path); }
+            try { return SaveVia(pid, how.Id, path, beforeRetry); }
             catch (FatalDialogError) { throw; }
             catch (Responsa430Error) { throw; }
             catch (StuckError e) { throw new StuckError(e.Message + " (save command " + how.How + ")"); }
@@ -816,13 +845,21 @@ namespace ResponsaMcp
         /// path never used before in this request, nothing here deletes a file, and "elsewhere" needs Responsa to be
         /// idle (SaveOutcome). Returns the path the text was saved to; the caller removes every path of this save
         /// (SavePaths).
+        /// IT-937 (finding 12): a first round that saved "elsewhere" may still have been counted against the weekly
+        /// text-save quota. So before the second round `beforeRetry` (for text saves: the quota read again) is asked;
+        /// a reason it returns stops the save with a QuotaError, and nothing is saved again. Null: no check.
         /// </summary>
-        public static string SaveVia(uint pid, int command, string path)
+        public static string SaveVia(uint pid, int command, string path, Func<string> beforeRetry)
         {
             var rounds = new List<string>();
             var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int round = 0; round < 2; round++)
             {
+                if (round > 0 && beforeRetry != null)
+                {
+                    string why = beforeRetry();
+                    if (why != null) { Trace("round " + round + " not made: " + why); throw new QuotaError(why); }
+                }
                 string p = round == 0 && !File.Exists(path) ? path : FreshPath(path, used);
                 used.Add(p);
                 Trace("round " + round + ": command " + command + ", path " + p + " " + FileState(p));
@@ -1166,6 +1203,11 @@ namespace ResponsaMcp
             IntPtr list = Need(page, Ids.RefList, "'כתיבת מקורות' page");
             IntPtr refEdit = Need(page, Ids.RefEdit, "'כתיבת מקורות' page");
             Need(page, Ids.RefFind, "'כתיבת מקורות' page");
+            ClearLateBoxes(pid);   // IT-937 (finding 2): a late box of an earlier call is never this reference's answer
+            // IT-937 (finding 3): the list still holds the candidates of the previous reference. It is emptied before Find,
+            // so "הצג" is pressed only on a list that Find filled for this reference, never on the previous one's first item.
+            Win.Send(list, Native.LB_RESETCONTENT, 0, 0);
+            if ((int)Win.Send(list, Native.LB_GETCOUNT, 0, 0) != 0) throw new StuckError(Version + ": the 'כתיבת מקורות' list could not be emptied before Find");
             Win.SetText(refEdit, reference);
             // IT-827: read back, so a field that did not take the reference never opens another text.
             if (Win.Text(refEdit) != reference) throw new StuckError(Version + ": the 'כתיבת מקורות' page did not take the reference");
@@ -1191,7 +1233,10 @@ namespace ResponsaMcp
                 foreach (var d in Win.Dialogs(pid))
                 {
                     if (IsSearchDialog(d) || IsIyun(d)) continue;
-                    string msg = Win.DialogMessage(d); Dismiss(d);
+                    string msg = Win.DialogMessage(d);
+                    // IT-937 (finding 2): a late "saved" box of an earlier save is answered; open_text goes on
+                    if (IsSavedBox(msg)) { Dismiss(d); continue; }
+                    Dismiss(d);
                     throw new ToolError("Responsa: " + (msg.Length > 0 ? msg : Win.Text(d)));
                 }
                 if (shown || !Native.IsWindow(list)) continue;

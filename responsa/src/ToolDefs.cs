@@ -54,7 +54,7 @@ namespace ResponsaMcp
                 new ToolDef {
                     Name = "open_text",
                     Description = "Text of one unit (amud, chapter, siman, teshuva...) by reference, as typed in Responsa's 'כתיבת מקורות', e.g. 'בבלי ברכות כז ב', 'רמבם תפילה ד א', 'שוע אוח רסג', 'משנה ברורה רסג'. Use a source line from search results to read a result in full. Returns Responsa's source title and the text. "
-                        + "Responsa counts every saved text against a weekly quota per PC; above it Responsa blocks all text saving, the user's own included, for days (IT-933). "
+                        + "Responsa counts every saved text against a weekly quota per PC; above it Responsa blocks all text saving, the user's own included, until it is reinstalled (the Responsa Project's official position: copyright, license clause 2.4). This tool is for focused reading per question, not for copying texts in bulk (IT-933, IT-937). "
                         + "So the tool saves only the start of the text, page by page, up to max_chars (`saved`, `truncated`, `save_quota` say what was saved and counted), "
                         + "and refuses before a save could reach the limit. Prefer search snippets and get_results; open a text only when needed, with a small max_chars.",
                     Schema = Obj(new Dictionary<string, object> {
