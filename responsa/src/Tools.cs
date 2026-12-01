@@ -260,6 +260,17 @@ namespace ResponsaMcp
             return first == null ? null : first.Trim();
         }
 
+        /// <summary>
+        /// IT-944: the seconds the search window took to open in this instance, once (the first search reply that sees
+        /// the measurement marks it reported); -1 when it was not measured in this instance or was already reported.
+        /// </summary>
+        internal static double FirstSearchWindowSeconds(Ui.SearchWindowTiming t, uint pid)
+        {
+            if (t == null || t.Pid != pid || t.Reported || t.Seconds < 0) return -1;
+            t.Reported = true;
+            return t.Seconds;
+        }
+
         public object Search(string query, int allDatabases, List<string> books, int limit, int timeoutSec)
         {
             CheckScope(allDatabases, books);
@@ -270,19 +281,22 @@ namespace ResponsaMcp
                 string scopeNote = null, restarted = null;
                 if (books != null)
                 {
-                    scope = ui.Run(delegate () { return Ui.SelectBooks((uint)pid, books, bookIndex, delegate { allSelected = false; toolBooks = true; }); }, 240000);
+                    scope = ui.Run(delegate () { return Ui.SelectBooks((uint)pid, books, bookIndex, delegate { allSelected = false; toolBooks = true; }); }, 240000 + Ui.OpenAdvancedMs);   // IT-944
                     allDatabases = 0;
                 }
                 else if (NeedsAllDatabases(allSelected, books) && chooserProblem == null)
                 {
                     try
                     {
-                        int widened = ui.Run(delegate () { return Ui.SelectAllDatabases((uint)pid); }, 120000);
+                        int widened = ui.Run(delegate () { return Ui.SelectAllDatabases((uint)pid); }, 120000 + Ui.OpenAdvancedMs);   // IT-944
                         scopeNote = ScopeNote(widened, toolBooks);
                         allSelected = true; toolBooks = false;
                     }
                     catch (StuckError e)
                     {
+                        // IT-944: the search window itself did not open: not the chooser's fault, so no lasting scope
+                        // warning; Op restarts the instance as for any stuck step.
+                        if (e is Ui.SearchWindowError) throw;
                         // The chooser was measured on Responsa 29 only. On a version where it differs, searches still run
                         // (as before IT-892), on a fresh instance, with a warning; the chooser is not tried again by this
                         // server, so one difference never turns every search into an error.
@@ -295,7 +309,7 @@ namespace ResponsaMcp
                 }
                 string scopeWarning = books == null && chooserProblem != null ? ChooserWarning(chooserProblem) + restarted : null;
                 int all = allDatabases;
-                Func<string, Ui.SearchOutcome> run = q => ui.Run(delegate () { return Ui.Search((uint)pid, q, all, timeoutSec); }, (timeoutSec + 30) * 1000);
+                Func<string, Ui.SearchOutcome> run = q => ui.Run(delegate () { return Ui.Search((uint)pid, q, all, timeoutSec); }, (timeoutSec + 30) * 1000 + Ui.OpenAdvancedMs);   // IT-944: timeoutSec starts after the search window is open
                 var outcome = run(query);
                 // IT-868: Responsa 31 reads [a:b] as [max:min], 29 and 34 as [min:max]. Rejected for that: once more, swapped.
                 string ranAs = null; List<string> firstMessages = null;
@@ -323,6 +337,9 @@ namespace ResponsaMcp
                     r["scope_warning"] = "Responsa said this search was limited to books although the tool selected every database; the result may be incomplete. Please report this with the output of responsa-mcp.exe doctor.";
                 if (outcome.ByDatabaseWindow) r["by_database_window"] = "confirmed Responsa's results-by-database window (אישור)";
                 r["seconds"] = outcome.Seconds;
+                // IT-944: on the first search of an instance, how long Responsa took to show its search window
+                double windowSeconds = FirstSearchWindowSeconds(Ui.LastSearchWindow, (uint)pid);
+                if (windowSeconds >= 0) r["search_window_seconds"] = windowSeconds;
                 if (outcome.Messages.Count > 0) r["responsa_messages"] = outcome.Messages;
                 foreach (var m in outcome.Messages)
                 {

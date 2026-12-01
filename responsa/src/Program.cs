@@ -99,6 +99,7 @@ namespace ResponsaMcp
                 o.WriteLine("status: " + McpServer.Serialize(tools.Status()));
                 var search = tools.Search(query, 1, null, 3, 180) as Dictionary<string, object>;
                 o.WriteLine("search: " + McpServer.Serialize(search));
+                SearchWindow(o);   // IT-944
                 // IT-934: the save commands by their menu text. The text is opened and closed, never saved: nothing counted.
                 bool menuFailed = false;
                 try { o.WriteLine("text_menu: " + McpServer.Serialize(tools.CheckTextMenu(DoctorText))); }
@@ -118,9 +119,19 @@ namespace ResponsaMcp
                 if (search != null && search.ContainsKey("hint")) { o.WriteLine("ERROR: " + search["hint"]); return 1; }
                 return menuFailed ? 1 : 0;
             }
-            catch (ToolError e) { o.WriteLine("ERROR: " + e.Message); o.WriteLine("save_dialog: " + Ui.LastSave); Windows(o); Kept(o, tools); return 1; }
+            catch (ToolError e) { o.WriteLine("ERROR: " + e.Message); SearchWindow(o); o.WriteLine("save_dialog: " + Ui.LastSave); Windows(o); Kept(o, tools); return 1; }
             // IT-827: anything else is reported too, never a raw exception without the context above
-            catch (Exception e) { o.WriteLine("ERROR (internal): " + e.GetType().Name + ": " + e.Message); o.WriteLine("save_dialog: " + Ui.LastSave); Windows(o); return 1; }
+            catch (Exception e) { o.WriteLine("ERROR (internal): " + e.GetType().Name + ": " + e.Message); SearchWindow(o); o.WriteLine("save_dialog: " + Ui.LastSave); Windows(o); return 1; }
+        }
+
+        /// <summary>
+        /// IT-944: how long Responsa took to show its search window on this PC (Responsa 34 builds its database tree
+        /// first), so a pilot on another version reports the real number. Printed after a failure too.
+        /// </summary>
+        static void SearchWindow(StreamWriter o)
+        {
+            var t = Ui.LastSearchWindow;
+            o.WriteLine("search_window: " + (t != null ? t.Report() : "not measured (no search step reached the Search command)"));
         }
 
         /// <summary>IT-934: every kept workspace copy, by path (status gives only their count and folder).</summary>

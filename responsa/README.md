@@ -31,6 +31,7 @@ Lets an AI agent (Claude Code, Claude Desktop, or any MCP client) search and rea
    - **`responsa-mcp.exe doctor --no-text`** (IT-934) runs every check except saving a text, so it adds nothing to Responsa's weekly save quota (see below). **Use it to send a report.** Plain `doctor` saves one page of a short text (measured on 29: 1,457 of the quota). Both forms take an optional control query: `doctor --no-text "#שבת [1:2] #חנוכה"`.
    - Both forms open one short text in the private instance **without saving it**, to find the save commands in that Responsa version's menus (`text_menu:`). `save_commands:` says how each save command was found (see "Command ids" below), and `menus_not_matched:` lists a menu in which one was not found.
    - `doctor` also lists every kept workspace copy by path (`kept_workspace_backups:`); `status` gives only their number and folder.
+   - `doctor` prints `search_window:`: how long Responsa took to show its search window on this PC, and the switch to "חיפוש מתקדם" (IT-944). It is printed after a failure too.
    - When a step gets stuck, `doctor` also prints `windows:`: every visible window of the private instance as it was at that moment, with its title, window class and button labels, and the titles of its inner (MDI) windows (IT-892). No other text of a window is printed. The same list ends the tool's error message.
 
 The Responsa disk (Disk-on-Key) must be connected, exactly as when the user runs Responsa.
@@ -40,7 +41,7 @@ The Responsa disk (Disk-on-Key) must be connected, exactly as when the user runs
 | Tool | Does |
 |---|---|
 | `status` | Starts the private instance if needed; reports install, version (`responsa_version`, `version_tested`), every install found (`responsa_installs`, the one used marked), the workspace file it protects (`workspace_file`), whether Responsa's environment had to be completed (`environment`), open searches, Responsa's weekly save quota (`save_quota`, IT-933), and the number and folder of kept workspace copies (`kept_workspace_backups`, `kept_workspace_backups_folder`; IT-934: never every path, a pilot had 35). |
-| `search` | Advanced-syntax query. Returns the total, results per database, and the first results (source line + snippet), up to 50. Optional `books`: search only named books (see below). IT-934: when Responsa refuses the search, the reply has `too_many_results: true` (more than 32,000) or `query_error` (Responsa's message), and no `total`; `total: 0` means no results. |
+| `search` | Advanced-syntax query. Returns the total, results per database, and the first results (source line + snippet), up to 50. Optional `books`: search only named books (see below). IT-934: when Responsa refuses the search, the reply has `too_many_results: true` (more than 32,000) or `query_error` (Responsa's message), and no `total`; `total: 0` means no results. IT-944: the first search of an instance also has `search_window_seconds`, how long Responsa took to show its search window. |
 | `get_results` | Another page of a search (≤ 50). The last 3 searches are kept. Each result has its real number `n` in the search. If Responsa's save holds anything but exactly the asked results, nothing is returned: the call fails and the instance is restarted (earlier `search_id`s are gone). |
 | `open_text` | One unit of text by reference (`בבלי ברכות כז ב`, `שוע אוח רסג`), up to `max_chars` (default 5,000, at most 60,000). Only that much is saved, page by page (IT-933): `saved`, `saved_part`, `truncated` and `save_quota` say what was saved and what Responsa counted. `source` is never empty. When several sources match, `candidates` (first 20) and `opened` name them. |
 | `close_windows` | Closes the result and text windows of the private instance. |
@@ -177,6 +178,12 @@ What the tool does:
   - `open_text` now saves only while its own window is active, and ignores late results windows.
   - If Save As still does not open, the error lists the instance's windows, so the next `doctor` output shows what was there instead.
 - **Distance order (IT-868):** Responsa 29 and 34 read `[a:b]` as min:max; Responsa 31 (measured by a pilot) as max:min and rejects `[1:3]` with "המרחק המקסימלי קטן מהמרחק המינימלי". On that message `search` swaps the two numbers of every `[a:b]` and runs the query once more, and says so in `ran_as` and `distance_note`. `doctor`'s control search goes through the same retry.
+- **A slow search window (IT-944):** Responsa 34 builds its database tree before it shows its search window. A pilot measured 7 to 16 seconds. The tool waited 10 seconds, so `responsa-v0.2.5-pilot` restarted the instance on every search on his PC.
+  - The tool now waits up to 60 seconds (`Ui.SearchWindowMs`) for the search window after the Search command, and up to 60 seconds more for its switch to "חיפוש מתקדם". Each wait ends as soon as the window is there, so a version that shows it at once is not slowed.
+  - A timeout names the version and the wait: "Responsa 34.0.0.0: the search window did not open after the Search command within 60 s", followed by the instance's windows. The instance is restarted, as for any stuck step.
+  - That timeout is not taken for a problem of the database chooser, so it leaves no lasting `scope_warning`.
+  - `search` and `doctor` report how long the window took (above), so pilots on other versions show the real number.
+  - Thanks to Yosef Michael Yoskovitz, who measured the delay and confirmed a 60-second wait on Responsa 34.
 
 ### The environment Responsa is started with (IT-868)
 

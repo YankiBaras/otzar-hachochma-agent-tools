@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
@@ -210,16 +211,92 @@ namespace ResponsaMcp
         }
 
         // ------------------------------------------------------------------ search
+        /// <summary>
+        /// IT-944: how long each of OpenAdvanced's two waits may take: the search window after the Search command, and
+        /// its switch to "חיפוש מתקדם". Responsa 34 builds its database tree before it shows the search window; a pilot
+        /// measured 7-16 s ("חיפוש קל"), and the old 10 s wait restarted the instance on every search. Each wait ends as
+        /// soon as the window is there, so a version that shows it at once is not slowed.
+        /// </summary>
+        public const int SearchWindowMs = 60000;
+        /// <summary>IT-944: what OpenAdvanced may add to a step that opens the search window (both waits), for the
+        /// budget of the ui.Run around that step.</summary>
+        public const int OpenAdvancedMs = 2 * SearchWindowMs;
+
+        /// <summary>IT-944: the timeout error of a wait on a window: the version, what did not happen, and the wait.</summary>
+        internal static string WaitTimeout(string version, string what, int ms)
+        {
+            return version + ": " + what + " within " + (ms / 1000) + " s";
+        }
+
+        /// <summary>IT-944: how long the search window took to open on this PC, for `doctor` and the first search reply.</summary>
+        public sealed class SearchWindowTiming
+        {
+            public uint Pid;
+            public string Version;
+            public double OpenSeconds = -1;     // the search window after the Search command; -1: it was already open
+            public double SwitchSeconds = -1;   // the switch to "חיפוש מתקדם"; -1: not reached
+            public bool TimedOut;
+            public bool Reported;               // already given in a search reply of this instance
+            /// <summary>Both waits together, in seconds (what a pilot compares), or -1 when nothing was measured.</summary>
+            public double Seconds
+            {
+                get
+                {
+                    if (OpenSeconds < 0 && SwitchSeconds < 0) return -1;
+                    return Math.Round(Math.Max(OpenSeconds, 0) + Math.Max(SwitchSeconds, 0), 1);
+                }
+            }
+            public string Report()
+            {
+                string open = OpenSeconds >= 0 ? string.Format(CultureInfo.InvariantCulture, "opened in {0:0.0} s", OpenSeconds) : "was already open";
+                string sw = SwitchSeconds >= 0 ? string.Format(CultureInfo.InvariantCulture, "; switch to 'חיפוש מתקדם' {0:0.0} s", SwitchSeconds) : "";
+                return Version + ": the search window " + open + sw + (TimedOut ? " (TIMED OUT)" : "") + "; each wait is up to " + SearchWindowMs / 1000 + " s";
+            }
+        }
+        /// <summary>IT-944: the last measured opening of the search window (it stays open after that, so it is measured
+        /// once per instance).</summary>
+        public static SearchWindowTiming LastSearchWindow;
+
+        /// <summary>IT-944: the search window did not open or did not switch in time. Not a database-chooser problem.</summary>
+        internal sealed class SearchWindowError : StuckError
+        {
+            public SearchWindowError(string message) : base(message) { }
+        }
+
         static IntPtr OpenAdvanced(uint pid)
         {
             IntPtr a = Win.Dialogs(pid).FirstOrDefault(d => Win.Text(d) == "חיפוש מתקדם");
             if (a != Z) return a;
+            var timing = new SearchWindowTiming { Pid = pid, Version = Version };
             IntPtr s = Win.Dialogs(pid).FirstOrDefault(IsSearchDialog);
-            if (s == Z) { Command(pid, Ids.Search); s = WaitDialog(pid, IsSearchDialog, 10000); }
-            if (s == Z) throw new StuckError("the Responsa search window did not open");
+            if (s == Z)
+            {
+                LastSearchWindow = timing;
+                Command(pid, Ids.Search);
+                var sw = Stopwatch.StartNew();
+                s = WaitDialog(pid, IsSearchDialog, SearchWindowMs);
+                timing.OpenSeconds = Math.Round(sw.Elapsed.TotalSeconds, 1);
+                if (s == Z)
+                {
+                    timing.TimedOut = true;
+                    throw new SearchWindowError(WaitTimeout(Version, "the search window did not open after the Search command", SearchWindowMs)
+                        + ". Windows of the private instance: " + DescribeWindows(pid));
+                }
+            }
+            var sw2 = Stopwatch.StartNew();
             if (Win.Text(s) != "חיפוש מתקדם") { Need(s, Ids.AdvancedType, "search window"); Win.Press(s, Ids.AdvancedType); }
-            a = WaitTitle(pid, "חיפוש מתקדם", 10000);
-            if (a == Z) throw new StuckError("could not switch Responsa to advanced search");
+            a = WaitTitle(pid, "חיפוש מתקדם", SearchWindowMs);
+            if (timing.OpenSeconds >= 0 || a == Z)
+            {
+                timing.SwitchSeconds = Math.Round(sw2.Elapsed.TotalSeconds, 1);
+                LastSearchWindow = timing;
+            }
+            if (a == Z)
+            {
+                timing.TimedOut = true;
+                throw new SearchWindowError(WaitTimeout(Version, "the search window did not switch to 'חיפוש מתקדם'", SearchWindowMs)
+                    + ". Windows of the private instance: " + DescribeWindows(pid));
+            }
             return a;
         }
 

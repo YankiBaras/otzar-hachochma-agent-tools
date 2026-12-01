@@ -41,11 +41,83 @@ namespace ResponsaMcp
             PageTests();       // IT-933
             ReviewFixTests();  // IT-937
             FollowupTests(samples);   // IT-934
+            SearchWindowTests();      // IT-944
             Check(Ui.FixBidi("(תלמוד ירושלמי (וילנא") == "תלמוד ירושלמי (וילנא)", "FixBidi visual parenthesis");
             Check(Ui.FixBidi("תלמוד בבלי") == "תלמוד בבלי", "FixBidi plain");
             Check(McpServer.Serialize(new Dictionary<string, object> { { "t", "גמ' <a> & b" } }) == "{\"t\":\"גמ' <a> & b\"}", "Serialize keeps ' < > & plain");
             Console.WriteLine(string.Format("{0} passed, {1} failed", passed, failed));
             return failed == 0 ? 0 : 1;
+        }
+
+        // ---- IT-944: Responsa 34 shows its search window after 7-16 s (a pilot's measurement); the tool waits up to 60 s
+        static void SearchWindowTests()
+        {
+            Check(Ui.SearchWindowMs == 60000, "one 60 s wait for the search window (" + Ui.SearchWindowMs + ")");
+            Check(Ui.OpenAdvancedMs == 2 * Ui.SearchWindowMs, "the ui.Run budget covers both waits");
+            string open = Ui.WaitTimeout("Responsa 34.0.0.0", "the search window did not open after the Search command", Ui.SearchWindowMs);
+            Check(open == "Responsa 34.0.0.0: the search window did not open after the Search command within 60 s", "timeout names the version, the wait and 60 s (" + open + ")");
+            Check(new Ui.SearchWindowError("x") is StuckError, "a search-window timeout is a StuckError (the instance is restarted)");
+            // the source: both waits of OpenAdvanced use the constant, no 10 s left there
+            string src = File.ReadAllText(Path.Combine(SrcDir(), "Ui.cs"));
+            int at = src.IndexOf("static IntPtr OpenAdvanced(uint pid)"), end = src.IndexOf("public sealed class SearchOutcome", at);
+            string body = at >= 0 && end > at ? src.Substring(at, end - at) : "";
+            Check(body.Length > 0 && !body.Contains("10000") && CountOf(body, "SearchWindowMs);") == 2, "OpenAdvanced: both waits use SearchWindowMs");
+            Check(CountOf(body, "throw new SearchWindowError(WaitTimeout(Version,") == 2, "OpenAdvanced: both timeouts name the version and the wait");
+            string tools = File.ReadAllText(Path.Combine(SrcDir(), "Tools.cs"));
+            Check(CountOf(tools, "+ Ui.OpenAdvancedMs)") == 3, "SelectBooks, SelectAllDatabases and Search have the budget for the two waits");
+            Check(tools.Contains("if (e is Ui.SearchWindowError) throw;"), "a search-window timeout is not taken for a database-chooser problem");
+
+            // the timing: reported by doctor, and once in the first search reply of an instance
+            var t = new Ui.SearchWindowTiming { Pid = 42, Version = "Responsa 34.0.0.0", OpenSeconds = 12.34, SwitchSeconds = 0.4 };
+            Check(t.Seconds == 12.7, "seconds: both waits (" + t.Seconds + ")");
+            Check(t.Report() == "Responsa 34.0.0.0: the search window opened in 12.3 s; switch to 'חיפוש מתקדם' 0.4 s; each wait is up to 60 s", "report (" + t.Report() + ")");
+            Check(Tools.FirstSearchWindowSeconds(t, 7) == -1, "another instance: not reported");
+            Check(Tools.FirstSearchWindowSeconds(t, 42) == 12.7 && t.Reported, "first search of the instance: reported");
+            Check(Tools.FirstSearchWindowSeconds(t, 42) == -1, "second search: not again");
+            Check(Tools.FirstSearchWindowSeconds(null, 42) == -1, "nothing measured: nothing reported");
+            var late = new Ui.SearchWindowTiming { Pid = 1, Version = "Responsa 34.0.0.0", OpenSeconds = 60.1, TimedOut = true };
+            Check(late.Report().Contains("opened in 60.1 s (TIMED OUT)") && late.Seconds == 60.1, "timed out: said so (" + late.Report() + ")");
+            var already = new Ui.SearchWindowTiming { Pid = 1, Version = "Responsa 29", SwitchSeconds = 0.2 };
+            Check(already.Report().Contains("was already open; switch to 'חיפוש מתקדם' 0.2 s"), "already open: said so (" + already.Report() + ")");
+
+            // the wait ends as soon as the window is there: a hidden-from-view #32770 of this process that appears after 1.5 s
+            const string title = "IT-944 test search window";
+            IntPtr made = IntPtr.Zero;   // matched by handle: this thread pumps no messages, so its title cannot be read
+            var done = new System.Threading.ManualResetEvent(false);
+            var maker = new System.Threading.Thread(delegate ()
+            {
+                System.Threading.Thread.Sleep(1500);
+                // WS_POPUP | WS_VISIBLE, WS_EX_TOOLWINDOW, far off-screen: nothing is shown to the user
+                IntPtr w = CreateWindowEx(0x80, "#32770", title, unchecked((int)0x90000000), -32000, -32000, 10, 10, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                made = w;
+                done.WaitOne(15000);
+                if (w != IntPtr.Zero) DestroyWindow(w);
+            });
+            maker.IsBackground = true;
+            maker.Start();
+            uint me = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            IntPtr found = Ui.WaitDialog(me, d => d == made, Ui.SearchWindowMs);
+            double s = sw.Elapsed.TotalSeconds;
+            done.Set();
+            maker.Join(5000);
+            Check(found != IntPtr.Zero && s >= 1.4 && s < 5, "the 60 s wait ends when the window appears (" + s.ToString("0.00") + " s)");
+            sw = System.Diagnostics.Stopwatch.StartNew();
+            Check(Ui.WaitDialog(me, d => false, 600) == IntPtr.Zero && sw.ElapsedMilliseconds >= 550 && sw.ElapsedMilliseconds < 3000, "a window that never appears: the wait ends at its limit");
+        }
+        static int CountOf(string s, string part)
+        {
+            int n = 0;
+            for (int i = s.IndexOf(part); i >= 0; i = s.IndexOf(part, i + part.Length)) n++;
+            return n;
+        }
+        /// <summary>responsa\src, found from the test exe in responsa\dist (or the current folder).</summary>
+        static string SrcDir()
+        {
+            foreach (var start in new[] { AppDomain.CurrentDomain.BaseDirectory, Environment.CurrentDirectory })
+                for (var d = new DirectoryInfo(start); d != null; d = d.Parent)
+                    if (File.Exists(Path.Combine(d.FullName, "src", "Ui.cs"))) return Path.Combine(d.FullName, "src");
+            return "src";
         }
 
         // ---- IT-934: follow-ups from the Responsa 34 pilot
