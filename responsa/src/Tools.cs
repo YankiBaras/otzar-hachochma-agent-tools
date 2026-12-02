@@ -539,7 +539,7 @@ namespace ResponsaMcp
                 var pages = new List<string>();
                 string text = null, title = null, firstHeader = null, lastHeader = null, how, stopped = null;
                 bool complete = false, capped = false, pagingStopped = false; long estimatedTotal = -1; long added = 0; bool addedKnown = q0.Known;
-                long lastDelta = -1; int chars1 = 0;
+                long lastDelta = -1; int chars1 = 0; string scrollStop = null;
                 SaveQuota qNow = q0;
                 // one save of `command` (window or all), guarded by the counter and measured by it
                 Func<int, long, string> save = (command, estimate) =>
@@ -583,7 +583,7 @@ namespace ResponsaMcp
                         return Ui.ReadScroll(Ui.TextView((uint)pid, t.Window));
                     }, 15000);
                     // how many lines a page is, before anything is saved: one page down and back (scrolling saves nothing)
-                    int probeLines = -1;
+                    int probeLines = -1; bool fits = false;
                     if (sc != null && !sc.AtEnd)
                     {
                         var start = sc;
@@ -591,11 +591,15 @@ namespace ResponsaMcp
                         if (down != null && down.Pos > start.Pos && !down.AtEnd) pageLines = probeLines = down.Pos - start.Pos;
                         // a text of under two pages stops the page down at its end: the page height measured before
                         else if (down != null && down.AtEnd && pageLines >= down.Pos - start.Pos) probeLines = pageLines;
+                        // IT-949: a standard scroll bar gives the lines a page shows (nPage); on 29 nPage is 0 and this is skipped
+                        else if (down != null && down.AtEnd && start.Page > 0 && start.Page >= down.Pos - start.Pos) probeLines = start.Page;
+                        // IT-949: a text that fits (on 29: Max 1, no scroll moves it): one page is all of it, no second page down
+                        else if (down != null && down.Pos == start.Pos && SaveParse.EndReached(start, down)) fits = true;
                         var back = ui.Run(delegate () { return Ui.ScrollTop((uint)pid, t.Window, start.View); }, 15000);
                         // IT-934 (finding 7): not back at the start is an error, never a "הכל" save: that saved the whole
                         // unit whatever max_chars was. Nothing has been saved yet; the instance is restarted.
                         if (back == null || back.Pos != start.Pos)
-                            throw new StuckError("the text view did not scroll back to its start after measuring a page (at line " + (back != null ? back.Pos.ToString() : "unknown") + " of " + start.Max + "); nothing was saved");
+                            throw new StuckError("the text view did not scroll back to its start after measuring a page (at line " + (back != null ? back.Pos.ToString() : "unknown") + " of " + start.Last + "; " + start.Report() + "); nothing was saved");
                         sc = back;
                     }
                     if (sc == null)
@@ -607,11 +611,11 @@ namespace ResponsaMcp
                         how = "all (this Responsa's text view could not be paged; save_whole_unit: true)";
                         complete = true;
                     }
-                    else if (probeLines > 0 && SaveParse.AllAtOnce(sc.Max, probeLines, maxChars))
+                    else if (probeLines > 0 && SaveParse.AllAtOnce(sc.Last, probeLines, maxChars))
                     {
                         // decided before any save (review round 1): a short text that max_chars covers (one "הכל" counts less
-                        // than its pages). Its estimate comes from the view's size (Max), measured before anything was saved.
-                        long allEst = Math.Max(SaveQuota.FirstPageEstimate, (long)(sc.Max + probeLines) * SaveParse.CharsPerLine * 4);
+                        // than its pages). Its estimate comes from the view's size (Last), measured before anything was saved.
+                        long allEst = Math.Max(SaveQuota.FirstPageEstimate, (long)(sc.Last + probeLines) * SaveParse.CharsPerLine * 4);
                         text = SaveParse.ParseText(save(Ids.TextSaveAll, allEst), out title);
                         how = "all (a short text that max_chars covers: one save counts least)";
                         complete = true;
@@ -626,18 +630,24 @@ namespace ResponsaMcp
                             catch (QuotaError e) { if (pages.Count == 0) throw; stopped = e.Message; break; }
                             if (pages.Count == 1) { string h; chars1 = SaveParse.PageBody(pages[0], out h).Length; }
                             text = SaveParse.MergePages(pages, out firstHeader, out lastHeader);
-                            if (sc.AtEnd) { complete = true; break; }
+                            if (sc.AtEnd || fits) { complete = true; break; }
                             if (text.Length >= maxChars) break;
                             var prev = sc;
                             sc = ui.Run(delegate () { return Ui.PageDown((uint)pid, t.Window, prev.View); }, 15000);
                             // IT-934 (finding 9): a page down that did not move is the end only if the view is at its end
-                            if (sc == null || sc.Pos <= prev.Pos) { complete = SaveParse.EndReached(prev, sc); if (!complete) pagingStopped = true; break; }
+                            if (sc == null || sc.Pos <= prev.Pos)
+                            {
+                                complete = SaveParse.EndReached(prev, sc);
+                                // IT-949: where the view stopped, for the report (scroll numbers only, no text)
+                                if (!complete) { pagingStopped = true; scrollStop = "before: " + prev.Report() + "; after the page down: " + (sc != null ? sc.Report() : "no scroll bar"); }
+                                break;
+                            }
                             if (pages.Count == 1 && !sc.AtEnd)
                             {
                                 // the first page down tells how many lines a page is: the size of the text, and whether the
                                 // page cap stops the call first. Never "הכל" after a page (review round 1).
                                 int more;
-                                if (SaveParse.PlanRest(chars1, sc.Pos - prev.Pos, prev.Pos, sc.Max, maxChars, 1, MaxTextPages, out more, out estimatedTotal) == "cap") capped = true;
+                                if (SaveParse.PlanRest(chars1, sc.Pos - prev.Pos, prev.Pos, sc.Last, maxChars, 1, MaxTextPages, out more, out estimatedTotal) == "cap") capped = true;
                                 pageLines = sc.Pos - prev.Pos;
                             }
                             if (pages.Count >= MaxTextPages) { capped = true; break; }
@@ -670,6 +680,7 @@ namespace ResponsaMcp
                     if (complete) r["chars_total"] = text.Length;
                     else if (estimatedTotal > 0) r["chars_total_estimate"] = estimatedTotal;
                     r["more"] = More(complete, capped, stopped != null, Math.Min(text.Length, maxChars), maxChars, pagingStopped);
+                    if (scrollStop != null) r["text_view_scroll"] = scrollStop;   // IT-949: for a report
                 }
                 else r["chars_total"] = text.Length;
                 if (stopped != null) r["quota_stop"] = stopped;
@@ -734,7 +745,7 @@ namespace ResponsaMcp
                 var t = ui.Run(delegate () { return Ui.OpenReference((uint)pid, reference, 30); }, 60000);
                 try
                 {
-                    return ui.Run(delegate ()
+                    var found = ui.Run(delegate ()
                     {
                         Ui.Activate((uint)pid, t.Window);
                         var r = new Dictionary<string, object>();
@@ -745,9 +756,34 @@ namespace ResponsaMcp
                         }
                         return r;
                     }, 15000);
+                    // IT-949: the text view's scroll bar, as open_text sees it (maximized), one page down and back.
+                    // Scrolling saves nothing; numbers only, no text. A failure here never fails the menu check.
+                    LastTextScroll = null;
+                    try { LastTextScroll = ui.Run(delegate () { return TextScrollReport((uint)pid, t.Window); }, 30000); }
+                    catch (Exception e) { LastTextScroll = "not read: " + e.Message; }
+                    return found;
                 }
                 finally { ui.Run(delegate () { Ui.CloseWindow((uint)pid, t.Window); return 0; }, 15000); }
             });
+        }
+
+        /// <summary>IT-949: the last CheckTextMenu's scroll report, for `doctor` (`text_scroll:`).</summary>
+        public static string LastTextScroll;
+
+        /// <summary>IT-949: the scroll values of a text window at its start, after one page down, and back at its start.</summary>
+        static string TextScrollReport(uint pid, IntPtr window)
+        {
+            Ui.MaximizeText(pid, window);
+            var view = Ui.TextView(pid, window);
+            var start = Ui.ReadScroll(view);
+            if (start == null) return "no readable vertical scroll bar in the text view" + (view == IntPtr.Zero ? " (no view with WS_VSCROLL)" : "");
+            if (start.AtEnd) return "at the start: " + start.Report() + "; the text fits one window, no page down";
+            var down = Ui.PageDown(pid, window, view);
+            var back = Ui.ScrollTop(pid, window, view);
+            string moved = down == null ? "" : down.Pos != start.Pos ? " (moved)"
+                : SaveParse.EndReached(start, down) ? " (did not move: the text fits, open_text takes it as complete)" : " (did not move, short of its end: open_text would report it truncated)";
+            return "at the start: " + start.Report() + "; after one page down: " + (down != null ? down.Report() : "no scroll bar") + moved
+                + "; back at the start: " + (back != null ? back.Report() : "no scroll bar");
         }
 
         /// <summary>

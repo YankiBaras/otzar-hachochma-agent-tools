@@ -206,6 +206,11 @@ What the tool does:
   - That timeout is not taken for a problem of the database chooser, so it leaves no lasting `scope_warning`.
   - `search` and `doctor` report how long the window took (above), so pilots on other versions show the real number.
   - Thanks to Yosef Michael Yoskovitz, who measured the delay and confirmed a 60-second wait on Responsa 34.
+- **A short text reported as "stopped scrolling" (IT-949):** pilots on Responsa 34 (a short mishna, ב"ק ו, ו) and Responsa 31 (רמבם גירושין ט, לח) got the whole text back, but marked `truncated`, with "Responsa's text view stopped scrolling before the end of the text".
+  - **Measured on Responsa 29:** a text that fits the window has `nMax` 1 (not 0, as an earlier note here assumed), and no scroll message moves it. The tool read that as a view stuck one line short of its end. The same mishna does this on 29. A text two lines longer than the window has `nMax` 2 and pages normally.
+  - **Now:** a page down that does not move, with at most one line to the view's end and the same scroll range, is the end: the text is `complete`. A view that stops more than a line short is still `truncated` (IT-934).
+  - **Standard scroll bars:** the end check now also counts `nPage` (the lines shown). Responsa 29 reports `nPage` 0; a version whose bar reports the lines shown would otherwise never reach its end. Whether 31 or 34 does this is not known.
+  - `doctor` (with or without `--no-text`) prints `text_scroll:` for the text it opens without saving: `nMin`, `nMax`, `nPage` and `nPos` at the start, after one page down and back. Numbers only, no text, and nothing is counted against the quota. An `open_text` that stops short has the same numbers in `text_view_scroll`.
 
 ### The environment Responsa is started with (IT-868)
 

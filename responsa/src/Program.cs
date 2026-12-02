@@ -105,6 +105,7 @@ namespace ResponsaMcp
                 bool menuFailed = false;
                 try { o.WriteLine("text_menu: " + McpServer.Serialize(tools.CheckTextMenu(DoctorText))); }
                 catch (ToolError e) { menuFailed = true; o.WriteLine("text_menu: ERROR: " + e.Message); }
+                o.WriteLine("text_scroll: " + (Tools.LastTextScroll ?? "not read (the text window did not open)"));   // IT-949
                 // IT-933: one page of a short text; skipped, not failed, when Responsa's weekly save quota does not allow it
                 if (noText) o.WriteLine("open_text: skipped (--no-text: no text saved, nothing counted against Responsa's weekly text-save quota)");
                 else

@@ -1010,16 +1010,29 @@ namespace ResponsaMcp
         /// <summary>
         /// IT-933: where the text view of an open_text window is scrolled. Measured on Responsa 29: the view is the MDI
         /// child's descendant with its own vertical scroll bar; nPos is the first line shown and nMax the last first-line
-        /// it can reach (nPage is 0), so the window shows the end of the text when Pos &gt;= Max. A text that fits has Max 0.
+        /// it can reach (nPage is 0), so the window shows the end of the text when Pos &gt;= Max. IT-949 (measured on 29): a
+        /// text that fits the window has Max 1 and cannot be scrolled at all (SaveParse.EndReached), not Max 0.
+        /// IT-949: a standard scroll bar (nPage &gt; 0, the lines shown) has nMax as the last line of the text, so the last
+        /// first-line it can reach is nMax - nPage + 1 (never below nMin), and Pos never reaches Max. Pilots on Responsa 31
+        /// and 34 got "stopped scrolling" for a complete short text; that is the suspected cause (not measured there).
+        /// `Last` is the last first-line for both kinds; every end check and size estimate uses it, never Max.
         /// </summary>
-        public sealed class TextScroll { public IntPtr View; public int Pos, Max; public bool AtEnd { get { return Pos >= Max; } } }
+        public sealed class TextScroll
+        {
+            public IntPtr View; public int Min, Pos, Max, Page;
+            /// <summary>The last first-line the view can reach: Max on a bar with nPage 0 (Responsa 29), else Max - Page + 1.</summary>
+            public int Last { get { return Page > 0 ? Math.Max(Min, Max - Page + 1) : Max; } }
+            public bool AtEnd { get { return Pos >= Last; } }
+            /// <summary>The raw values, for diagnostics (numbers only, no text).</summary>
+            public string Report() { return "nMin " + Min + ", nMax " + Max + ", nPage " + Page + ", nPos " + Pos + " (last first-line " + Last + (AtEnd ? ", at the end" : "") + ")"; }
+        }
 
         public static TextScroll ReadScroll(IntPtr view)
         {
             if (view == Z || !Native.IsWindow(view)) return null;
             var si = new Native.SCROLLINFO { cbSize = 28, fMask = 0x17 };   // SIF_ALL
             if (!Native.GetScrollInfo(view, Native.SB_VERT, ref si)) return null;
-            return new TextScroll { View = view, Pos = si.nPos, Max = si.nMax };
+            return new TextScroll { View = view, Min = si.nMin, Pos = si.nPos, Max = si.nMax, Page = (int)Math.Min(si.nPage, (uint)int.MaxValue) };
         }
 
         /// <summary>IT-933: the text view of a text window (the largest descendant with WS_VSCROLL), or zero.</summary>
@@ -1063,7 +1076,8 @@ namespace ResponsaMcp
         /// <summary>
         /// IT-933: scrolls the text view one page down (nothing is saved) and returns where it is now. Measured on 29:
         /// a page moves by the lines the window shows, so the next "חלון" save starts where the last one ended (or
-        /// repeats its last, partly shown line); at the end, the view stops at Max and the last save overlaps.
+        /// repeats its last, partly shown line); at the end, the view stops at its last first-line (TextScroll.Last; Max on
+        /// 29) and the last save overlaps.
         /// </summary>
         public static TextScroll PageDown(uint pid, IntPtr window, IntPtr view)
         {

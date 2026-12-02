@@ -237,8 +237,8 @@ namespace ResponsaMcp
         /// page cap stops it first. Returns "pages" or "cap" (more than maxPages in all: the call stops at maxPages
         /// pages, truncated, and the rest is not saved). Never "הכל": once a page of a text is saved and counted, a
         /// "הכל" save of the same text would count that page a second time with the whole source. The whole text is
-        /// estimated from the view: `lines` lines a page, `max` the last first line, so about max + lines lines, at
-        /// chars1 / lines characters a line.
+        /// estimated from the view: `lines` lines a page, `max` the last first line (TextScroll.Last, IT-949), so about
+        /// max + lines lines, at chars1 / lines characters a line.
         /// </summary>
         public static string PlanRest(int chars1, int lines, int pos, int max, int maxChars, int pagesSoFar, int maxPages, out int pages, out long estimatedTotal)
         {
@@ -259,7 +259,7 @@ namespace ResponsaMcp
 
         /// <summary>
         /// IT-933: before anything is saved, whether one "הכל" save is the cheapest way to answer: the text has more than
-        /// one page (max &gt; 0), its page height is known (`lines`, from a page down and back, which saves nothing), and
+        /// one page (max &gt; 0; `max` is TextScroll.Last, IT-949), its page height is known (`lines`, from a page down and back, which saves nothing), and
         /// at CharsPerLine the whole text, about (max + lines) lines, fits in maxChars. Then pages would save all of it
         /// too, and each page past the first repeats part of the last (measured on 29: 3 pages of שו"ע או"ח רסג counted
         /// 17,019, one "הכל" 12,283). This is decided only before the first save; after a page, never "הכל" (PlanRest).
@@ -273,11 +273,17 @@ namespace ResponsaMcp
         /// IT-934 (finding 9, Itamar Levi's review): after a page down that did not move the view, whether the text was
         /// saved to its end: only when the view is at its end (before or now). A view that stopped short of its end (it did
         /// not move within 3 s) is not the end: the text is truncated, never "complete" with a partial chars_total.
+        /// IT-949: "at its end" is TextScroll.AtEnd, which counts nPage, so a standard scroll bar (Responsa 31/34, suspected)
+        /// whose page down stops at its last first-line is the end too. And measured on Responsa 29 (2026-12-02): a text
+        /// that fits the window has nMax 1, not 0, and no scroll message moves it (SB_PAGEDOWN, SB_LINEDOWN, SB_BOTTOM);
+        /// a text two lines longer than the window has nMax 2 and pages to 2. So a view that did not move with at most one
+        /// line to its last first-line (and the same range) is the end. A view that stops more than a line short is not.
         /// </summary>
         public static bool EndReached(Ui.TextScroll prev, Ui.TextScroll now)
         {
             if (prev != null && prev.AtEnd) return true;
-            return now != null && prev != null && now.AtEnd && now.Pos == prev.Pos && now.Max == prev.Max;
+            if (now == null || prev == null || now.Pos != prev.Pos || now.Max != prev.Max || now.Page != prev.Page) return false;
+            return now.AtEnd || now.Last - now.Pos <= 1;
         }
 
         /// <summary>

@@ -43,6 +43,7 @@ namespace ResponsaMcp
             FollowupTests(samples);   // IT-934
             SearchWindowTests();      // IT-944
             ChooserTests();           // IT-945
+            ScrollTests();            // IT-949
             Check(Ui.FixBidi("(תלמוד ירושלמי (וילנא") == "תלמוד ירושלמי (וילנא)", "FixBidi visual parenthesis");
             Check(Ui.FixBidi("תלמוד בבלי") == "תלמוד בבלי", "FixBidi plain");
             Check(McpServer.Serialize(new Dictionary<string, object> { { "t", "גמ' <a> & b" } }) == "{\"t\":\"גמ' <a> & b\"}", "Serialize keeps ' < > & plain");
@@ -52,6 +53,80 @@ namespace ResponsaMcp
 
         // ---- IT-945: Responsa 33 (a pilot): "בחר במאגר אחד לפחות" from the chooser, and searches limited to the user's books
         static KeyValuePair<string, int> N(string name, int image) { return new KeyValuePair<string, int>(name, image); }
+        /// <summary>
+        /// IT-949: the end of a text view for both kinds of scroll bar. Responsa 29 (measured): nPage 0, nMax the last
+        /// first-line. A standard bar (suspected on Responsa 31/34): nPage the lines shown, nMax the last line.
+        /// </summary>
+        static void ScrollTests()
+        {
+            // simulates a view of `lines` lines, `page` lines shown: where page downs stop, and what the loop decides
+            Func<int, int, bool, List<Ui.TextScroll>> walk = (lines, page, standard) =>
+            {
+                int last = Math.Max(0, lines - page);
+                var seq = new List<Ui.TextScroll>();
+                int pos = 0;
+                for (int i = 0; i < 50; i++)
+                {
+                    seq.Add(standard ? new Ui.TextScroll { Min = 0, Max = lines - 1, Page = page, Pos = pos } : new Ui.TextScroll { Max = last, Pos = pos });
+                    if (pos >= last) break;
+                    pos = Math.Min(pos + page, last);
+                }
+                return seq;
+            };
+            // the window loop's end decision: saved pages until AtEnd; a page down that does not move ends by EndReached
+            Func<List<Ui.TextScroll>, int> pagesToEnd = seq =>
+            {
+                for (int i = 0; i < seq.Count; i++)
+                {
+                    if (seq[i].AtEnd) return i + 1;
+                    var next = i + 1 < seq.Count ? seq[i + 1] : seq[i];
+                    if (next.Pos <= seq[i].Pos) return SaveParse.EndReached(seq[i], next) ? i + 1 : -1;
+                }
+                return -1;
+            };
+            foreach (bool std in new[] { false, true })
+            {
+                string kind = std ? "standard bar" : "29's bar (nPage 0)";
+                var fits = walk(10, 29, std);
+                Check(fits.Count == 1 && fits[0].AtEnd && fits[0].Last == 0 && pagesToEnd(fits) == 1, "scroll, " + kind + ": a short text that fits is at its end at once (one page, complete)");
+                var exact = walk(29, 29, std);
+                Check(exact[0].AtEnd && pagesToEnd(exact) == 1, "scroll, " + kind + ": a text of exactly one window is at its end at once");
+                var bit = walk(40, 29, std);
+                Check(!bit[0].AtEnd && bit.Count == 2 && bit[1].AtEnd && bit[1].Pos == 11 && bit[1].Last == 11 && pagesToEnd(bit) == 2, "scroll, " + kind + ": one page plus a bit: two pages, complete");
+                var many = walk(29 * 10 + 5, 29, std);
+                Check(many.Count == 11 && many.Take(10).All(x => !x.AtEnd) && many[10].AtEnd && pagesToEnd(many) == 11, "scroll, " + kind + ": many pages: complete at the last one (" + many.Count + ")");
+                // a view that really stops short of its end (IT-934 finding 9): still not complete
+                var shortStop = new List<Ui.TextScroll> { many[0], many[1], many[1] };
+                Check(pagesToEnd(shortStop) == -1, "scroll, " + kind + ": a view that stops short of its end is not complete");
+                Check(!SaveParse.EndReached(many[1], many[1]) && !SaveParse.EndReached(many[1], null), "scroll, " + kind + ": stuck in the middle or no bar after a page down: not the end");
+                // the page down that does not move, at the end (the loop's EndReached path), is complete
+                Check(SaveParse.EndReached(bit[1], bit[1]), "scroll, " + kind + ": a page down that did not move at the end is complete");
+            }
+            // measured on 29 (2026-12-02): a text that fits has nMax 1 and no scroll moves it (Bava Kamma 6:6, the pilot's
+            // mishna, and the doctor's Berakhot 2a); Shulchan Aruch OC 1 (nMax 2) paged to 2
+            var fit29 = new Ui.TextScroll { Max = 1, Pos = 0 };
+            Check(!fit29.AtEnd && SaveParse.EndReached(fit29, new Ui.TextScroll { Max = 1, Pos = 0 }), "scroll, 29: a text that fits (nMax 1, did not move) is complete, not 'stopped scrolling'");
+            Check(!SaveParse.EndReached(new Ui.TextScroll { Max = 2, Pos = 0 }, new Ui.TextScroll { Max = 2, Pos = 0 }), "scroll, 29: nMax 2 that did not move is short of its end (it pages to 2 when it works)");
+            Check(!SaveParse.EndReached(new Ui.TextScroll { Max = 1, Pos = 0 }, new Ui.TextScroll { Max = 3, Pos = 0 }), "scroll, 29: the range changed: not taken as the end");
+            Check(!SaveParse.EndReached(new Ui.TextScroll { Max = 1, Pos = 0 }, null), "scroll, 29: no bar after a page down: not the end");
+            Check(SaveParse.EndReached(new Ui.TextScroll { Max = 40, Page = 29, Pos = 11 }, new Ui.TextScroll { Max = 40, Page = 29, Pos = 11 }), "scroll, standard bar: one line short (Last 12) that did not move is the end, as on 29");
+            // the pilot case on a standard bar: before IT-949 (Pos >= Max) this short text was never at its end
+            var pilot = new Ui.TextScroll { Min = 0, Max = 10, Page = 29, Pos = 0 };
+            Check(pilot.AtEnd && !(pilot.Pos >= pilot.Max), "scroll: the Responsa 31/34 short text (nMax 10, nPage 29, nPos 0) is at its end; Pos >= Max was not");
+            Check(!SaveParse.EndReached(new Ui.TextScroll { Max = 40, Page = 29, Pos = 5 }, new Ui.TextScroll { Max = 40, Page = 20, Pos = 5 }), "scroll: the page size changed and the view is not at its end: not complete");
+            Check(new Ui.TextScroll { Min = 1, Max = 10, Page = 29, Pos = 1 }.AtEnd, "scroll: a bar that starts at 1 and fits is at its end at 1");
+            Check(new Ui.TextScroll { Max = 33, Pos = 0 }.Last == 33 && !new Ui.TextScroll { Max = 33, Pos = 32 }.AtEnd && new Ui.TextScroll { Max = 33, Pos = 33 }.AtEnd, "scroll, 29: Last is Max, as measured (unchanged)");
+            // the same text gives the same plan and estimates on both bars (29's measured שו"ע או"ח רסג: 62 lines, Max 33)
+            var v29 = new Ui.TextScroll { Max = 33 }; var vStd = new Ui.TextScroll { Max = 61, Page = 29 };
+            Check(v29.Last == 33 && vStd.Last == 33, "scroll: 62 lines, 29 a page: last first-line 33 on both bars");
+            Check(SaveParse.AllAtOnce(vStd.Last, 29, 7000) == SaveParse.AllAtOnce(v29.Last, 29, 7000) && SaveParse.AllAtOnce(vStd.Last, 29, 7000), "scroll: 'all at once' decided the same on both bars");
+            int p1, p2; long t1, t2;
+            string a1 = SaveParse.PlanRest(2659, 29, 0, v29.Last, 60000, 1, 10, out p1, out t1), a2 = SaveParse.PlanRest(2659, 29, 0, vStd.Last, 60000, 1, 10, out p2, out t2);
+            Check(a1 == a2 && p1 == p2 && t1 == t2, "scroll: the plan and chars_total_estimate are the same on both bars (" + t1 + ", " + t2 + ")");
+            string rep = pilot.Report();
+            Check(rep.Contains("nMax 10") && rep.Contains("nPage 29") && rep.Contains("nPos 0") && rep.Contains("at the end"), "scroll: the report has the numbers (" + rep + ")");
+        }
+
         static void ChooserTests()
         {
             var full = new List<string> { "תנ\"ך", "תלמוד בבלי", "שו\"ת" };
