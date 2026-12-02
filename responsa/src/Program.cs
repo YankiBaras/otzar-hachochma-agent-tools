@@ -100,6 +100,7 @@ namespace ResponsaMcp
                 var search = tools.Search(query, 1, null, 3, 180) as Dictionary<string, object>;
                 o.WriteLine("search: " + McpServer.Serialize(search));
                 SearchWindow(o);   // IT-944
+                Chooser(o);        // IT-945
                 // IT-934: the save commands by their menu text. The text is opened and closed, never saved: nothing counted.
                 bool menuFailed = false;
                 try { o.WriteLine("text_menu: " + McpServer.Serialize(tools.CheckTextMenu(DoctorText))); }
@@ -119,9 +120,9 @@ namespace ResponsaMcp
                 if (search != null && search.ContainsKey("hint")) { o.WriteLine("ERROR: " + search["hint"]); return 1; }
                 return menuFailed ? 1 : 0;
             }
-            catch (ToolError e) { o.WriteLine("ERROR: " + e.Message); SearchWindow(o); o.WriteLine("save_dialog: " + Ui.LastSave); Windows(o); Kept(o, tools); return 1; }
+            catch (ToolError e) { o.WriteLine("ERROR: " + e.Message); SearchWindow(o); Chooser(o); o.WriteLine("save_dialog: " + Ui.LastSave); Windows(o); Kept(o, tools); return 1; }
             // IT-827: anything else is reported too, never a raw exception without the context above
-            catch (Exception e) { o.WriteLine("ERROR (internal): " + e.GetType().Name + ": " + e.Message); SearchWindow(o); o.WriteLine("save_dialog: " + Ui.LastSave); Windows(o); return 1; }
+            catch (Exception e) { o.WriteLine("ERROR (internal): " + e.GetType().Name + ": " + e.Message); SearchWindow(o); Chooser(o); o.WriteLine("save_dialog: " + Ui.LastSave); Windows(o); return 1; }
         }
 
         /// <summary>
@@ -132,6 +133,17 @@ namespace ResponsaMcp
         {
             var t = Ui.LastSearchWindow;
             o.WriteLine("search_window: " + (t != null ? t.Report() : "not measured (no search step reached the Search command)"));
+        }
+
+        /// <summary>
+        /// IT-945: what the database chooser did in the control search (steps, top-level names and images, the "בחר הכל"
+        /// button, the selected view) and how "חיפוש בכל המאגרים" was set. Names, images and labels only, no book text.
+        /// </summary>
+        static void Chooser(StreamWriter o)
+        {
+            var t = Ui.LastChooser;
+            o.WriteLine("chooser: " + (t != null ? t.Report() : "not used (no step reached the database chooser)"));
+            o.WriteLine("all_databases_box: " + (Ui.LastAllDatabasesBox ?? "not set (no search reached the advanced search window)"));
         }
 
         /// <summary>IT-934: every kept workspace copy, by path (status gives only their count and folder).</summary>

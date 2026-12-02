@@ -300,6 +300,37 @@ namespace ResponsaMcp
             return a;
         }
 
+        /// <summary>
+        /// IT-945: sets "חיפוש בכל המאגרים" (Ids.AllDatabases) by a real click, only when its state differs from `on`, and
+        /// waits until the box shows the new state. BM_SETCHECK only changed how the box looks: Responsa 34 (measured by
+        /// a pilot, Yoskovitz) still searched only the user's books, because Responsa never got BN_CLICKED. BM_CLICK
+        /// sends the button's own mouse down/up, so its parent gets BN_CLICKED as from a user's click. A box that is
+        /// disabled, or does not take the click, is a StuckError that names the version (the instance is restarted).
+        /// </summary>
+        internal static void SetAllDatabases(IntPtr dlg, bool on)
+        {
+            IntPtr box = Need(dlg, Ids.AllDatabases, "advanced search window");
+            Func<bool> isOn = () => (long)Win.Send(box, Native.BM_GETCHECK, 0, 0) == 1;
+            bool was = isOn();
+            if (was == on) { LastAllDatabasesBox = Version + ": 'חיפוש בכל המאגרים' was already " + (on ? "ticked" : "unticked"); return; }
+            if (!Native.IsWindowEnabled(box))
+            {
+                LastAllDatabasesBox = Version + ": 'חיפוש בכל המאגרים' is disabled";
+                throw new StuckError(Version + ": the box 'חיפוש בכל המאגרים' is disabled, so the tool cannot " + (on ? "tick" : "untick") + " it");
+            }
+            Win.Click(box);
+            var sw = Stopwatch.StartNew();
+            while (isOn() != on && sw.ElapsedMilliseconds < 3000) Thread.Sleep(100);
+            if (isOn() != on)
+            {
+                LastAllDatabasesBox = Version + ": 'חיפוש בכל המאגרים' did not take the click";
+                throw new StuckError(Version + ": the box 'חיפוש בכל המאגרים' did not take the click (it stayed " + (was ? "ticked" : "unticked") + ")");
+            }
+            LastAllDatabasesBox = Version + ": 'חיפוש בכל המאגרים' " + (on ? "ticked" : "unticked") + " by a click in " + sw.ElapsedMilliseconds + " ms";
+        }
+        /// <summary>IT-945: how the last search set "חיפוש בכל המאגרים", for `doctor`.</summary>
+        public static string LastAllDatabasesBox;
+
         public sealed class SearchOutcome
         {
             public IntPtr Window; public int Total; public string Title;
@@ -317,7 +348,7 @@ namespace ResponsaMcp
             var res = new SearchOutcome();
             var before = new HashSet<long>(MdiChildren(pid).Select(h => h.ToInt64()));
             IntPtr a = OpenAdvanced(pid);
-            if (allDatabases >= 0) Win.Send(Need(a, Ids.AllDatabases, "advanced search window"), Native.BM_SETCHECK, allDatabases, 0);
+            if (allDatabases >= 0) SetAllDatabases(a, allDatabases == 1);
             IntPtr q = Need(a, Ids.AdvQuery, "advanced search window");
             IntPtr run = Need(a, Ids.RunSearch, "advanced search window");
             Win.SetText(q, query);
@@ -463,8 +494,17 @@ namespace ResponsaMcp
         }
         static bool SelectedView(IntPtr page) { return Win.Text(Win.Kid(page, Ids.DbTitle)).Contains("שנבחרו"); }
 
-        /// <summary>A dialog of ours other than the search dialog and the chooser (a warning): fatal for this operation.</summary>
-        static void CheckNoMessage(uint pid)
+        /// <summary>IT-945: Responsa's "select at least one database" warning ("אזהרה | בחר במאגר אחד לפחות.", a pilot's v33).</summary>
+        public static bool IsAtLeastOneWarning(string message) { return (message ?? "").Contains("בחר במאגר אחד לפחות"); }
+
+        /// <summary>
+        /// A dialog of ours other than the search dialog and the chooser (a warning): fatal for this operation.
+        /// IT-945: except Responsa's "בחר במאגר אחד לפחות" before OK (atOk false). A version that warns the moment its
+        /// selection is empty (after "התחל שוב", or a "בחר הכל" that clears) shows it in the middle of a selection the tool
+        /// is still making; it is answered (its own OK) and noted in the trace, and the selection is read back from the
+        /// selected view before OK as always. At OK it stays fatal: there it means the selection really is empty.
+        /// </summary>
+        internal static void CheckNoMessage(uint pid, bool atOk = false)
         {
             foreach (var d in Win.Dialogs(pid))
             {
@@ -473,8 +513,98 @@ namespace ResponsaMcp
                 if (Win.DialogMessage(d).Contains("הקובץ נשמר")) { Dismiss(d); continue; }
                 string fatal = FatalText(d);
                 if (fatal != null) throw new FatalDialogError(fatal);
-                throw new StuckError("Responsa showed '" + Win.Text(d) + "': " + Win.DialogMessage(d) + " while the books were selected");
+                var t = LastChooser;
+                if (!atOk && t != null && !t.Finished && IsAtLeastOneWarning(Win.DialogMessage(d)))
+                {
+                    Dismiss(d);
+                    t.Answered.Add(t.Step);
+                    Thread.Sleep(300);
+                    continue;
+                }
+                // IT-945: the step that got the message (a pilot's Responsa 33 said "בחר במאגר אחד לפחות" at an unknown step)
+                var tr = LastChooser;
+                throw new StuckError("Responsa showed '" + Win.Text(d) + "': " + Win.DialogMessage(d) + " while the books were selected"
+                    + (tr != null && !tr.Finished ? " (" + tr.Step + ")" : ""));
             }
+        }
+
+        /// <summary>
+        /// IT-945: what one use of the database chooser saw, for errors, `scope_warning` and `doctor`: the step it reached
+        /// (or that got a message), the top-level database names with their tree images before and after, the "בחר הכל"
+        /// button (id, label, enabled, state, before and after its press) and what Responsa's own "selected" view
+        /// listed. Database names, images and button labels only, never a book's text.
+        /// </summary>
+        public sealed class ChooserTrace
+        {
+            public string Operation, Step = "opening the chooser", Before, After, SelectAll, SelectedView, Result;
+            public bool Finished;
+            public readonly List<string> Answered = new List<string>();   // steps after which "בחר במאגר אחד לפחות" was answered
+            public ChooserTrace(string operation) { Operation = operation; }
+            public string Report()
+            {
+                var p = new List<string> { Version + ", " + Operation, "step: " + Step };
+                if (Answered.Count > 0) p.Add("answered 'בחר במאגר אחד לפחות' " + string.Join(", ", Answered.Select(s => "(" + s + ")").ToArray()));
+                if (Before != null) p.Add("top-level nodes before (name:image): " + Before);
+                if (After != null) p.Add("images after: " + After);
+                if (SelectAll != null) p.Add("'בחר הכל': " + SelectAll);
+                if (SelectedView != null) p.Add("selected view: " + SelectedView);
+                if (Result != null) p.Add("result: " + Result);
+                return string.Join("; ", p.ToArray());
+            }
+        }
+        /// <summary>IT-945: the last chooser use (kept after the instance is restarted), for `doctor`.</summary>
+        public static ChooserTrace LastChooser;
+
+        /// <summary>IT-945: a chooser step failed; the message carries the trace (ChooserTrace.Report).</summary>
+        internal sealed class ChooserError : StuckError
+        {
+            public readonly string Problem;
+            public ChooserError(string problem, ChooserTrace trace) : base(problem + " [chooser: " + trace.Report() + "]") { Problem = problem; }
+        }
+
+        /// <summary>IT-945: "name:image" of every top-level node, for the trace (images only with names = false).</summary>
+        internal static string Nodes(IEnumerable<KeyValuePair<string, int>> nodes, bool names)
+        {
+            return string.Join(names ? ", " : ",", nodes.Select(n => names ? n.Key + ":" + n.Value : n.Value.ToString()).ToArray());
+        }
+        static List<KeyValuePair<string, int>> TopNodes(RemoteTree t)
+        {
+            return t.Children(Z).Select(i => { int img; string s = t.Text(i, out img); return new KeyValuePair<string, int>(s, img); }).ToList();
+        }
+        /// <summary>IT-945: a button's id, label, enabled and BM_GETSTATE, for the trace.</summary>
+        static string ButtonInfo(IntPtr b)
+        {
+            if (b == Z || !Native.IsWindow(b)) return "gone";
+            return "id " + Native.GetDlgCtrlID(b) + " '" + Win.Text(b).Replace("&", "").Trim() + "' " + (Native.IsWindowEnabled(b) ? "enabled" : "disabled")
+                + ", state 0x" + ((long)Win.Send(b, Native.BM_GETSTATE, 0, 0)).ToString("X");
+        }
+
+        /// <summary>
+        /// IT-945: compares Responsa's own "selected" view ("רשימת המאגרים שנבחרו", what OK will apply) with the full
+        /// tree's top-level names. Null when every name is listed, all with one image that is not Responsa 29's
+        /// "partly"; otherwise what differs. A pilot's Responsa 33 showed every node with the "selected" image and still
+        /// said at OK that nothing was selected: the image alone is not proof.
+        /// </summary>
+        internal static string CompareSelectedView(IList<string> full, IList<KeyValuePair<string, int>> listed)
+        {
+            if (full.Count == 0) return "the database tree had no top-level nodes";
+            var missing = full.Where(n => !listed.Any(l => l.Key == n)).ToList();
+            if (missing.Count > 0)
+                return "Responsa's selected view lists " + listed.Count + " of " + full.Count + " databases (not listed: "
+                    + string.Join(", ", missing.Take(8).ToArray()) + (missing.Count > 8 ? ", ..." : "") + ")";
+            var images = listed.Select(l => l.Value).Distinct().ToList();
+            if (images.Count > 1 || images[0] == RemoteTree.Partly)
+                return "Responsa's selected view lists every database, but not all fully selected (images " + Nodes(listed, false) + ")";
+            return null;
+        }
+        /// <summary>IT-945: switches the chooser to its selected view and reads its top-level nodes (it stays there).</summary>
+        static List<KeyValuePair<string, int>> ReadSelectedView(IntPtr page, RemoteTree tree, IList<string> full, ChooserTrace tr)
+        {
+            Win.Press(page, Ids.DbSelectedView);
+            WaitView(page, true);
+            var listed = TopNodes(tree);
+            tr.SelectedView = listed.Count + " of " + full.Count + " listed" + (listed.Count > 0 ? ", images " + Nodes(listed, false) : "");
+            return listed;
         }
 
         /// <summary>
@@ -504,10 +634,10 @@ namespace ResponsaMcp
         {
             Win.Press(page, Ids.DbOk);
             var sw = Stopwatch.StartNew();
-            while (Native.IsWindow(sheet) && Native.IsWindowVisible(sheet) && sw.ElapsedMilliseconds < 8000) { Thread.Sleep(150); CheckNoMessage(pid); }
+            while (Native.IsWindow(sheet) && Native.IsWindowVisible(sheet) && sw.ElapsedMilliseconds < 8000) { Thread.Sleep(150); CheckNoMessage(pid, true); }
             if (Native.IsWindow(sheet) && Native.IsWindowVisible(sheet)) throw new StuckError("the database chooser did not close");
             Thread.Sleep(200);
-            CheckNoMessage(pid);
+            CheckNoMessage(pid, true);
         }
 
         /// <summary>Closes the chooser without applying it (Cancel), if it is still open.</summary>
@@ -531,42 +661,138 @@ namespace ResponsaMcp
         /// </summary>
         public static int SelectAllDatabases(uint pid)
         {
-            IntPtr sheet;
-            IntPtr page = OpenChooser(pid, out sheet);
+            var tr = new ChooserTrace("select every database");
+            LastChooser = tr;
+            IntPtr sheet = Z, page = Z;
             bool done = false;
             try
             {
+                page = OpenChooser(pid, out sheet);
+                tr.Step = "switching to the full tree";
                 if (SelectedView(page)) { Win.Press(page, Ids.DbSelectedView); WaitView(page, false); }
-                int changed = 0;
+                int changed;
+                ViewCheck check;
                 using (var tree = new RemoteTree(Win.Kid(page, Ids.DbTree)))
                 {
+                    tr.Step = "reading the tree";
                     WaitTree(tree, t => t.Count > 0, "show its tree");
-                    var tops = tree.Children(IntPtr.Zero);
-                    changed = tops.Count(i => tree.Image(i) != RemoteTree.Selected);
-                    if (changed == 0) return 0;   // already everything: Cancel (finally)
+                    var before = TopNodes(tree);
+                    var names = before.Select(n => n.Key).ToList();
+                    tr.Before = Nodes(before, true);
+                    changed = before.Count(n => n.Value != RemoteTree.Selected);
                     // The chooser's own "בחר הכל", found by its label (one press; clicking 20 nodes took 8 s on 29).
-                    // Without that button, or if it did not select everything, every top-level node is clicked.
                     var all = Win.Buttons(page).Where(k => k.Value == "בחר הכל").ToList();
-                    if (all.Count == 1)
+                    tr.SelectAll = all.Count == 1 ? ButtonInfo(all[0].Key) : all.Count + " buttons with this label (not pressed)";
+                    if (changed == 0)
                     {
-                        Win.PressButton(all[0].Key);
-                        var sw = Stopwatch.StartNew();
-                        while (sw.ElapsedMilliseconds < 3000 && !tree.Children(IntPtr.Zero).All(i => tree.Image(i) == RemoteTree.Selected)) Thread.Sleep(100);
-                        CheckNoMessage(pid);
+                        // IT-945: "already everything" by the images is checked in the selected view before it is believed
+                        tr.Step = "checking the selected view (the tree showed every database selected)";
+                        check = TryReadSelectedView(page, tree, names, tr);
+                        if (check.Diff == null)
+                        {
+                            tr.Result = "already every database" + (check.Read ? "" : " (by the tree images only)");
+                            tr.Finished = true;
+                            return 0;   // nothing changed: Cancel (finally)
+                        }
+                        changed = ClickMissing(pid, page, tree, names, check, tr);
                     }
-                    foreach (var item in tree.Children(IntPtr.Zero))
+                    else
                     {
-                        if (tree.Image(item) == RemoteTree.Selected) continue;
-                        SelectItem(tree, item);
-                        CheckNoMessage(pid);
+                        if (all.Count == 1)
+                        {
+                            tr.Step = "after 'בחר הכל'";
+                            Win.PressButton(all[0].Key);
+                            var sw = Stopwatch.StartNew();
+                            while (sw.ElapsedMilliseconds < 3000 && !tree.Children(Z).All(i => tree.Image(i) == RemoteTree.Selected)) Thread.Sleep(100);
+                            tr.SelectAll += "; after the press: " + ButtonInfo(all[0].Key);
+                            tr.After = Nodes(TopNodes(tree), false);
+                            CheckNoMessage(pid);
+                        }
+                        // Without that button, or if it did not select everything, every top-level node is clicked.
+                        tr.Step = "after clicking a database node";
+                        foreach (var item in tree.Children(Z))
+                        {
+                            if (tree.Image(item) == RemoteTree.Selected) continue;
+                            SelectItem(tree, item);
+                            CheckNoMessage(pid);
+                        }
+                        WaitTree(tree, t => t.Children(Z).All(i => t.Image(i) == RemoteTree.Selected), "select every database");
+                        tr.After = Nodes(TopNodes(tree), false);
+                        tr.Step = "checking the selected view";
+                        check = TryReadSelectedView(page, tree, names, tr);
+                        if (check.Diff != null) ClickMissing(pid, page, tree, names, check, tr);
                     }
-                    WaitTree(tree, t => t.Children(IntPtr.Zero).All(i => t.Image(i) == RemoteTree.Selected), "select every database");
                 }
+                tr.Step = "at OK";
                 ApplyChooser(pid, sheet, page);
                 done = true;
+                tr.Result = "every database selected (" + changed + " changed)" + (check.Read ? "" : "; the selected view could not be read");
+                tr.Finished = true;
                 return changed;
             }
-            finally { if (!done) CancelChooser(sheet, page); }
+            catch (SearchWindowError) { throw; }   // IT-944: the search window, not the chooser
+            catch (ChooserError) { throw; }
+            catch (StuckError e) { tr.Result = "failed"; throw new ChooserError(e.Message, tr); }
+            finally { if (!done && page != Z) CancelChooser(sheet, page); }
+        }
+
+        /// <summary>IT-945: what the selected view showed: the difference (null: every database), the names it did not
+        /// list, and whether it could be read at all.</summary>
+        internal sealed class ViewCheck { public string Diff; public List<string> Missing = new List<string>(); public bool Read; }
+
+        /// <summary>
+        /// IT-945: reads the selected view (ReadSelectedView). A view that does not switch on this version (its title was
+        /// measured on 29 only) is noted in the trace and gives no difference with Read false: the caller keeps the
+        /// image check, as before IT-945. Leaves the chooser in the selected view when it switched.
+        /// </summary>
+        static ViewCheck TryReadSelectedView(IntPtr page, RemoteTree tree, IList<string> names, ChooserTrace tr)
+        {
+            var r = new ViewCheck();
+            try
+            {
+                var listed = ReadSelectedView(page, tree, names, tr);
+                r.Read = true;
+                r.Diff = CompareSelectedView(names, listed);
+                r.Missing = names.Where(n => !listed.Any(l => l.Key == n)).ToList();
+            }
+            catch (StuckError e)
+            {
+                if (!e.Message.Contains("did not switch its view")) throw;
+                tr.SelectedView = "could not be read on this version (its title '" + Short(Win.Text(Win.Kid(page, Ids.DbTitle))) + "' did not change as on 29)";
+            }
+            return r;
+        }
+
+        /// <summary>
+        /// IT-945: the selected view did not list databases that the tree images called selected. Back in the full tree,
+        /// each of them is clicked once, without waiting for an image (on such a version the image is what misled), and
+        /// the selected view is read again. Anything still not as asked, or nothing to click (a database listed but not
+        /// fully selected): a ChooserError, so OK is never pressed on a selection known to be incomplete. Returns how
+        /// many nodes were clicked; leaves the chooser in the selected view.
+        /// </summary>
+        static int ClickMissing(uint pid, IntPtr page, RemoteTree tree, IList<string> names, ViewCheck check, ChooserTrace tr)
+        {
+            if (check.Missing.Count == 0) throw new ChooserError(check.Diff, tr);
+            tr.Step = "clicking the databases the selected view did not list";
+            string first = tr.SelectedView;
+            Win.Press(page, Ids.DbSelectedView); WaitView(page, false);
+            WaitTree(tree, t => t.Count > 0, "show its tree");
+            int clicked = 0;
+            foreach (var item in tree.Children(Z))
+            {
+                if (!check.Missing.Contains(tree.Text(item))) continue;
+                tree.Click(item);
+                Thread.Sleep(400);
+                CheckNoMessage(pid);
+                clicked++;
+            }
+            tr.After = Nodes(TopNodes(tree), false) + " (after clicking " + clicked + " node(s) again)";
+            tr.Step = "checking the selected view again";
+            var listed = ReadSelectedView(page, tree, names, tr);
+            tr.SelectedView = "first " + first + "; then " + tr.SelectedView;
+            string again = CompareSelectedView(names, listed);
+            if (again != null) throw new ChooserError(again + " (also after clicking those databases again)", tr);
+            return clicked;
         }
 
         /// <summary>IT-892: clicks one tree item until it shows as selected (as Toggle, without a book path).</summary>
@@ -588,46 +814,63 @@ namespace ResponsaMcp
         /// nodes as Responsa's "selected" view shows them, and notes on names taken from several places. Throws ToolError
         /// for a name that matches nothing or several places, StuckError if the selection could not be made or read back
         /// as asked (the caller then restarts the instance, which drops whatever was selected).
+        /// IT-945: every step is traced (LastChooser); a StuckError leaves as a ChooserError that carries the trace.
         /// </summary>
         public static BookSelection SelectBooks(uint pid, IList<string> entries, BookIndexCache cache, Action changing)
         {
-            IntPtr sheet;
-            IntPtr page = OpenChooser(pid, out sheet);
+            var tr = new ChooserTrace("select books");   // IT-945
+            LastChooser = tr;
+            IntPtr sheet = Z, page = Z;
             bool done = false;
             try
             {
+                page = OpenChooser(pid, out sheet);
+                tr.Step = "switching to the full tree";
                 if (SelectedView(page)) { Win.Press(page, Ids.DbSelectedView); WaitView(page, false); }
                 List<BookNode> asked, shown; List<string> notes;
                 using (var tree = new RemoteTree(Win.Kid(page, Ids.DbTree)))
                 {
+                    tr.Step = "finding the books in the tree";
                     var live = new LiveBookTree(tree, cache);
                     try { asked = BookMatch.ResolveAll(live, entries, out notes); }
                     catch (BookTreeChanged) { cache.Top = null; asked = BookMatch.ResolveAll(live, entries, out notes); }
+                    tr.Before = Nodes(TopNodes(tree), true);
 
                     changing();
+                    tr.Step = "after 'התחל שוב'";
                     Win.Press(page, Ids.DbReset);
                     WaitTree(tree, t => t.Count > 0 && t.Children(IntPtr.Zero).All(i => t.Image(i) == RemoteTree.NotSelected), "clear the selection");
+                    Thread.Sleep(300);   // IT-945: a "select at least one" warning of a version that warns on an empty selection
                     CheckNoMessage(pid);
+                    tr.After = Nodes(TopNodes(tree), false);
+                    tr.Step = "after clicking a book";
                     foreach (var n in asked) Toggle(tree, n);
                     CheckNoMessage(pid);
                 }
                 // Read back what is selected, from Responsa's own "selected" view.
+                tr.Step = "reading the selected view";
                 Win.Press(page, Ids.DbSelectedView);
                 WaitView(page, true);
                 CheckNoMessage(pid);
                 using (var tree = new RemoteTree(Win.Kid(page, Ids.DbTree))) shown = ReadSelected(tree, asked);
+                tr.SelectedView = shown.Count + " node(s) listed";
                 string diff = BookMatch.Compare(asked, shown);
                 if (diff != null) throw new StuckError("Responsa did not select the books as asked (" + diff + ")");
 
+                tr.Step = "at OK";
                 ApplyChooser(pid, sheet, page);
                 done = true;
+                tr.Result = "the books selected";
+                tr.Finished = true;
                 return new BookSelection { Nodes = shown, Notes = notes };
             }
             catch (BookTreeChanged) { cache.Top = null; throw; }   // read the tree names again next time
+            catch (SearchWindowError) { throw; }                    // IT-944: the search window, not the chooser
+            catch (StuckError e) { tr.Result = "failed"; throw new ChooserError(e.Message, tr); }   // IT-945: with the trace
             finally
             {
                 // A name error (or anything before OK): close the chooser without applying it.
-                if (!done) CancelChooser(sheet, page);
+                if (!done && page != Z) CancelChooser(sheet, page);
             }
         }
 

@@ -13,6 +13,8 @@
 //   -exists2    as -exists, for every chosen file: the second prompt is for the tool's fresh name
 //   -existsodd  as -exists2, but the second prompt is titled with a path that is not the tool's
 //   bydb[-nook|-stays]  IT-892: Responsa 33's "רשימת תוצאות לפי מאגרים" window (see ByDatabase); no Save As window
+//   checkbox[-disabled|-deaf]  IT-945: the "חיפוש בכל המאגרים" box (see CheckBox)
+//   atleastone          IT-945: Responsa 33's "בחר במאגר אחד לפחות" warning (see AtLeastOne)
 // Args: <mode> <folder> <log file>. The folder is the initial folder and the only place it writes besides the
 // chosen path; the driver only ever gives paths inside its own scratch folder.
 using System;
@@ -133,6 +135,64 @@ static class SaveAsHost
         return 0;
     }
 
+    /// <summary>
+    /// IT-945: the advanced search window's "חיפוש בכל המאגרים" (id 1024) in a "#32770" window titled "חיפוש מתקדם". Every
+    /// BN_CLICKED that reaches the parent is logged as CLICKED|1024. "checkbox": an auto check box (a click toggles it).
+    /// "checkbox-disabled": the same, disabled. "checkbox-deaf": a plain check box whose parent never toggles it, so a
+    /// click is logged but the box keeps its state.
+    /// </summary>
+    static int CheckBox(string mode, string log)
+    {
+        const int WS_POPUP = unchecked((int)0x80000000), WS_VISIBLE = 0x10000000, WS_CAPTION = 0xC00000, WS_CHILD = 0x40000000, WS_DISABLED = 0x08000000;
+        IntPtr w = CreateWindowEx(0, "#32770", "חיפוש מתקדם", WS_POPUP | WS_VISIBLE | WS_CAPTION, 100, 100, 400, 200, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        int style = WS_CHILD | WS_VISIBLE | (mode == "checkbox-deaf" ? 0x2 /* BS_CHECKBOX */ : 0x3 /* BS_AUTOCHECKBOX */) | (mode == "checkbox-disabled" ? WS_DISABLED : 0);
+        CreateWindowEx(0, "Button", "חיפוש בכל המאגרים", style, 10, 10, 300, 24, w, (IntPtr)1024, IntPtr.Zero, IntPtr.Zero);
+        IntPtr prev = IntPtr.Zero;
+        WndProc proc = (h, m, wp, lp) =>
+        {
+            if (m == 0x111 /* WM_COMMAND */ && ((int)wp & 0xFFFF) == 1024 && (((int)wp >> 16) & 0xFFFF) == 0 /* BN_CLICKED */)
+            {
+                File.AppendAllText(log, "CLICKED|1024\r\n");
+                return IntPtr.Zero;
+            }
+            return CallWindowProc(prev, h, m, wp, lp);
+        };
+        prev = SetWindowLong(w, -4 /* GWL_WNDPROC */, proc);
+        MSG msg;
+        while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) { TranslateMessage(ref msg); DispatchMessage(ref msg); }
+        GC.KeepAlive(proc);
+        return 0;
+    }
+
+    /// <summary>
+    /// IT-945: Responsa 33's warning as a pilot's report quoted it: a "#32770" box with no title, the texts "אזהרה" and
+    /// "בחר במאגר אחד לפחות.", and "אישור" (id 1). A press is logged as PRESSED|id and closes it.
+    /// </summary>
+    static int AtLeastOne(string log)
+    {
+        const int WS_POPUP = unchecked((int)0x80000000), WS_VISIBLE = 0x10000000, WS_CAPTION = 0xC00000, WS_CHILD = 0x40000000;
+        IntPtr d = CreateWindowEx(0, "#32770", "", WS_POPUP | WS_VISIBLE | WS_CAPTION, 100, 100, 300, 150, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        CreateWindowEx(0, "Static", "אזהרה", WS_CHILD | WS_VISIBLE, 10, 10, 260, 20, d, (IntPtr)1100, IntPtr.Zero, IntPtr.Zero);
+        CreateWindowEx(0, "Static", "בחר במאגר אחד לפחות.", WS_CHILD | WS_VISIBLE, 10, 35, 260, 20, d, (IntPtr)1101, IntPtr.Zero, IntPtr.Zero);
+        CreateWindowEx(0, "Button", "אישור", WS_CHILD | WS_VISIBLE, 10, 70, 90, 26, d, (IntPtr)1, IntPtr.Zero, IntPtr.Zero);
+        IntPtr prev = IntPtr.Zero;
+        WndProc proc = (h, m, wp, lp) =>
+        {
+            if (m == 0x111 /* WM_COMMAND */)
+            {
+                File.AppendAllText(log, "PRESSED|" + ((int)wp & 0xFFFF) + "\r\n");
+                DestroyWindow(h); PostQuitMessage(0);
+                return IntPtr.Zero;
+            }
+            return CallWindowProc(prev, h, m, wp, lp);
+        };
+        prev = SetWindowLong(d, -4 /* GWL_WNDPROC */, proc);
+        MSG msg;
+        while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) { TranslateMessage(ref msg); DispatchMessage(ref msg); }
+        GC.KeepAlive(proc);
+        return 0;
+    }
+
     static string Class(IntPtr h) { var sb = new StringBuilder(256); GetClassName(h, sb, 256); return sb.ToString(); }
     static string Text(IntPtr h) { var sb = new StringBuilder(2048); SendMessage(h, 0x0D, (IntPtr)2048, sb); return sb.ToString(); }
 
@@ -161,6 +221,8 @@ static class SaveAsHost
     {
         string mode = a[0], dir = a[1], log = a[2];
         if (mode.StartsWith("bydb")) return ByDatabase(mode, log);   // IT-892
+        if (mode.StartsWith("checkbox")) return CheckBox(mode, log);   // IT-945
+        if (mode == "atleastone") return AtLeastOne(log);             // IT-945
         bool classic = mode.StartsWith("classic");
         var buf = Marshal.AllocHGlobal(2 * 2048);
         var init = Encoding.Unicode.GetBytes("respsrch\0"); Marshal.Copy(init, 0, buf, init.Length);

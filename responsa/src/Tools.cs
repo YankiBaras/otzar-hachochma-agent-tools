@@ -56,6 +56,7 @@ namespace ResponsaMcp
         bool allSelected;
         bool toolBooks;                                           // the selection that is not "all" is the tool's own books scope
         string chooserProblem;                                    // IT-892: selecting every database failed on this server (never tried again)
+        string chooserProblemShort;                               // IT-945: the same without the chooser trace, for later warnings
         readonly BookIndexCache bookIndex = new BookIndexCache(); // IT-789: names of the database tree, read once
 
         sealed class SearchState { public int Id; public string Query; public int Total; public IntPtr Window; }
@@ -232,12 +233,58 @@ namespace ResponsaMcp
             return "Your own Responsa limits searches to the books you chose there. This search ran on all databases in the tool's private Responsa; your own selection was not used and was not changed.";
         }
 
-        /// <summary>IT-892: what a search without books says when every database could not be selected on this version.</summary>
-        public static string ChooserWarning(string problem)
+        /// <summary>
+        /// IT-892: what a search without books says when every database could not be selected on this version.
+        /// IT-945: it says first, plainly, that the results may be limited to the user's own books (a pilot's agent got 2
+        /// results instead of 2,110 and could not tell why), and that the total may be far too small.
+        /// IT-945 (review round 1): what it says about "חיפוש בכל המאגרים" follows the value the search really passed to
+        /// Ui.Search (`box`: 1 ticked, 0 unticked, -1 left as it was) and how Ui.SetAllDatabases found the box
+        /// (`boxLine`, Ui.LastAllDatabasesBox of that search: "was already ...", or null), so it is built after the search.
+        /// </summary>
+        public static string ChooserWarning(string problem, int box, string boxLine)
         {
-            return "The tool could not select every database in its private Responsa on this version (" + problem + "). "
-                + "If your own Responsa limits searches to some books, this search was limited to them too. Please report this with the output of responsa-mcp.exe doctor.";
+            return "Results may be limited to the books selected in your own Responsa, so the total may be far smaller than on all databases. "
+                + "The tool could not select every database in its private Responsa on this version (" + problem + "); " + BoxPhrase(box, boxLine) + ". "
+                + "To search everything, choose all databases in your own Responsa ('ניהול המאגרים') and confirm, then restart the tool. "
+                + "Please report this with the output of responsa-mcp.exe doctor --no-text.";
         }
+
+        /// <summary>IT-945 (review round 1): the part of ChooserWarning about "חיפוש בכל המאגרים", from the value used.</summary>
+        public static string BoxPhrase(int box, string boxLine)
+        {
+            bool already = boxLine != null && boxLine.Contains("was already");
+            if (box == 1)
+                return (already ? "'חיפוש בכל המאגרים' was already ticked" : "it ticked 'חיפוש בכל המאגרים' instead")
+                    + ", which on some versions does not lift a book selection";
+            if (box == 0)
+                return (already ? "'חיפוש בכל המאגרים' was already unticked and was left so" : "it unticked 'חיפוש בכל המאגרים'")
+                    + ", as asked (all_databases: false), so nothing lifted a book selection";
+            return "'חיפוש בכל המאגרים' was left as it was";
+        }
+
+        /// <summary>IT-945: every database was selected, and Responsa still said the search was limited to books.</summary>
+        public const string LimitedWarning = "Results may be limited to the books selected in your own Responsa: Responsa said this search was limited to books although the tool selected every database, so the total may be far too small. "
+            + "Please report this with the output of responsa-mcp.exe doctor --no-text.";
+
+        /// <summary>
+        /// IT-945: the state for "חיפוש בכל המאגרים": as the agent asked, except that a search without books, after the
+        /// chooser failed, ticks it when the agent did not say (-1). Books: as given (Search sets 0 for books).
+        /// </summary>
+        public static int AllDatabasesFor(int asked, IList<string> books, bool chooserFailed)
+        {
+            if (books == null && chooserFailed && asked < 0) return 1;
+            return asked;
+        }
+
+        /// <summary>IT-945: a books search when the chooser failed on a version other than the tested one.</summary>
+        public static string BooksChooserError(string problem)
+        {
+            return "Searching only some books (books) does not work yet on " + Ui.Version + ": the tool could not set the book selection in its private Responsa ("
+                + problem + "). Nothing was searched; the private Responsa instance was restarted. Search without books instead, and please report this with the output of responsa-mcp.exe doctor --no-text.";
+        }
+
+        /// <summary>IT-945: the instance is the version responsa-mcp was tested on (its chooser was measured there).</summary>
+        bool Tested() { return inst.Install != null && inst.Install.Major == WorkspaceFile.TestedMajor; }
 
         /// <summary>IT-892: Responsa still said the search was limited to books ("החיפוש מוגבל לספרים").</summary>
         public static bool SaysLimited(IEnumerable<string> messages)
@@ -281,7 +328,18 @@ namespace ResponsaMcp
                 string scopeNote = null, restarted = null;
                 if (books != null)
                 {
-                    scope = ui.Run(delegate () { return Ui.SelectBooks((uint)pid, books, bookIndex, delegate { allSelected = false; toolBooks = true; }); }, 240000 + Ui.OpenAdvancedMs);   // IT-944
+                    try
+                    {
+                        scope = ui.Run(delegate () { return Ui.SelectBooks((uint)pid, books, bookIndex, delegate { allSelected = false; toolBooks = true; }); }, 240000 + Ui.OpenAdvancedMs);   // IT-944
+                    }
+                    catch (Ui.ChooserError e)
+                    {
+                        // IT-945: on the tested version a chooser failure is a passing fault (Op restarts, "try again");
+                        // on another version it is said plainly that book-limited search does not work there yet
+                        if (Tested()) throw;
+                        Restart();
+                        throw new ToolError(BooksChooserError(e.Message));
+                    }
                     allDatabases = 0;
                 }
                 else if (NeedsAllDatabases(allSelected, books) && chooserProblem == null)
@@ -301,16 +359,23 @@ namespace ResponsaMcp
                         // (as before IT-892), on a fresh instance, with a warning; the chooser is not tried again by this
                         // server, so one difference never turns every search into an error.
                         chooserProblem = e.Message;
+                        var ce = e as Ui.ChooserError;   // IT-945: later warnings give the problem and the step only
+                        chooserProblemShort = (ce != null ? ce.Problem : e.Message) + (Ui.LastChooser != null ? " (" + Ui.LastChooser.Step + ")" : "");
                         restarted = " The private Responsa instance was restarted once for this; earlier search_ids are gone.";
                         Restart();
                         Ready();
                         pid = (int)inst.Pid;
                     }
                 }
-                string scopeWarning = books == null && chooserProblem != null ? ChooserWarning(chooserProblem) + restarted : null;
-                int all = allDatabases;
+                // IT-945: without the chooser, "חיפוש בכל המאגרים" (now a real click) is the only way left to lift the
+                // user's own selection; it is ticked unless the agent asked for it unticked
+                int all = AllDatabasesFor(allDatabases, books, chooserProblem != null);
                 Func<string, Ui.SearchOutcome> run = q => ui.Run(delegate () { return Ui.Search((uint)pid, q, all, timeoutSec); }, (timeoutSec + 30) * 1000 + Ui.OpenAdvancedMs);   // IT-944: timeoutSec starts after the search window is open
+                Ui.LastAllDatabasesBox = null;   // IT-945 (review round 1): the line of this search only, for the warning below
                 var outcome = run(query);
+                // IT-945 (review round 1): built after the search, from the box value it used and how the box was found
+                string scopeWarning = books == null && chooserProblem != null
+                    ? ChooserWarning(restarted != null ? chooserProblem : chooserProblemShort, all, Ui.LastAllDatabasesBox) + restarted : null;
                 // IT-868: Responsa 31 reads [a:b] as [max:min], 29 and 34 as [min:max]. Rejected for that: once more, swapped.
                 string ranAs = null; List<string> firstMessages = null;
                 if (outcome.Window == IntPtr.Zero && Distance.IsOrderError(outcome.Messages))
@@ -334,7 +399,8 @@ namespace ResponsaMcp
                 // IT-892: every database was selected, and Responsa still said the search was limited: never silent
                 if (scopeWarning != null) r["scope_warning"] = scopeWarning;
                 else if (books == null && SaysLimited(outcome.Messages))
-                    r["scope_warning"] = "Responsa said this search was limited to books although the tool selected every database; the result may be incomplete. Please report this with the output of responsa-mcp.exe doctor.";
+                    r["scope_warning"] = LimitedWarning;
+                if (r.ContainsKey("scope_warning") && SaysLimited(outcome.Messages)) r["limited_to_your_books"] = true;   // IT-945: Responsa said so itself
                 if (outcome.ByDatabaseWindow) r["by_database_window"] = "confirmed Responsa's results-by-database window (אישור)";
                 r["seconds"] = outcome.Seconds;
                 // IT-944: on the first search of an instance, how long Responsa took to show its search window

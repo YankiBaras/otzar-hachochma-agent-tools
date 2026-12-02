@@ -87,7 +87,7 @@ namespace ResponsaMcp
         [DllImport("kernel32.dll")] public static extern bool ReadProcessMemory(IntPtr p, IntPtr a, byte[] b, uint size, out IntPtr read);
 
         public const uint WM_SETTEXT = 0x0C, WM_GETTEXT = 0x0D, WM_GETTEXTLENGTH = 0x0E, WM_CLOSE = 0x10, WM_COMMAND = 0x111;
-        public const uint BM_GETCHECK = 0xF0, BM_SETCHECK = 0xF1, BM_CLICK = 0xF5;
+        public const uint BM_GETCHECK = 0xF0, BM_SETCHECK = 0xF1, BM_GETSTATE = 0xF2, BM_CLICK = 0xF5;
         public const uint WM_MDIACTIVATE = 0x222, WM_MDIGETACTIVE = 0x229;
         public const uint LB_RESETCONTENT = 0x184, LB_GETCOUNT = 0x18B, LB_GETCURSEL = 0x188, LB_SETCURSEL = 0x186, LB_GETTEXT = 0x189, LB_GETTEXTLEN = 0x18A;
         public const uint LVM_GETITEMCOUNT = 0x1004, LVM_GETITEMTEXTW = 0x1073;

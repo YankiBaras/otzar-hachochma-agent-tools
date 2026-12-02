@@ -26,6 +26,12 @@ Lets an AI agent (Claude Code, Claude Desktop, or any MCP client) search and rea
      ```json
      { "mcpServers": { "responsa": { "command": "C:\\Users\\<you>\\AppData\\Local\\ResponsaMcp\\bin\\responsa-mcp.exe" } } }
      ```
+   - **Claude Desktop from the Microsoft Store** (IT-945, as reported by a pilot on Windows 11; not checked here): the Store version did not read `%APPDATA%\Claude\claude_desktop_config.json`. The pilot had to put the same `mcpServers` entry in the `claude_desktop_config.json` of each of these folders:
+     - `%APPDATA%\Claude\`
+     - `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\`
+     - `%LOCALAPPDATA%\Claude-Data\Claude_*\`
+
+     `Claude_*` is the Store package's folder name, which differs per PC. If the server does not appear in Claude Desktop, look for `claude_desktop_config.json` under these folders, and restart Claude Desktop after the change.
 4. Install the skill: copy `skill\responsa` to `%USERPROFILE%\.claude\skills\`, or upload it as a skill in Claude.
 5. Check: `responsa-mcp.exe doctor` first prints the Responsa version, the workspace file it found, every Responsa install found and the environment Responsa will get (`install:`). It then starts the private instance, runs a control search, opens one text, prints how the Save As window went (`save_dialog:`) and stops. It takes about 15 seconds. When something fails on your Responsa version, send this output.
    - **`responsa-mcp.exe doctor --no-text`** (IT-934) runs every check except saving a text, so it adds nothing to Responsa's weekly save quota (see below). **Use it to send a report.** Plain `doctor` saves one page of a short text (measured on 29: 1,457 of the quota). Both forms take an optional control query: `doctor --no-text "#שבת [1:2] #חנוכה"`.
@@ -82,6 +88,22 @@ So before a search without `books`, the tool opens its own instance's database c
   - If Responsa still says "מוגבל לספרים" after this, the reply has a `scope_warning`. That has not been seen.
 - **If the chooser cannot be used on a version** (it was measured on Responsa 29 only): the instance is restarted once, the search runs as before IT-892, and its reply has a `scope_warning` that names the problem. That server does not try the chooser again, so one difference never turns every search into an error.
 - A search **with** `books` behaves as before (previous section).
+
+### Responsa 33: "בחר במאגר אחד לפחות" and results limited to the user's books (IT-945)
+
+A pilot on Responsa 33 got this on every search: "Responsa showed '': אזהרה | בחר במאגר אחד לפחות. while the books were selected". His own Responsa was limited to one book (the Mordechai), so `#שבת [1:2] #חנוכה` found 2 results; on Responsa 34 the same query finds 2,110. Searches with `books` failed the same way. There is no Responsa 33 here, so the cause is not known. The tool now:
+
+- **Ticks "חיפוש בכל המאגרים" by a real click.** Before, it set the box with `BM_SETCHECK`, which changes only how the box looks. A pilot (Yoskovitz) measured on Responsa 34 that Responsa then still searched only the user's books. The tool now sends `BM_CLICK`, only when the box's state differs from the one asked, and waits until the box shows it. A box that is disabled or does not change is an error that names the version.
+  - After the chooser failed, a search without `books` ticks the box even when `all_databases` was not given, since it is the only way left to lift the user's selection.
+- **Checks the chooser in Responsa's own "selected" view before OK.** The tree's green icons were taken as proof that a database was selected. On the pilot's Responsa 33 every icon looked selected, and OK still said that nothing was. So the tool now reads "רשימת המאגרים שנבחרו" (the list OK applies) before it presses OK, and before it believes "already everything".
+  - A database that the view does not list is clicked once more, and the view is read again. If it is still missing, OK is never pressed, and the tool goes on as when the chooser cannot be used (above).
+  - A version whose selected view cannot be switched to keeps the old check by the icons, and the diagnostics say so.
+- **Answers "בחר במאגר אחד לפחות" in the middle of a selection.** One possible cause is a version that warns the moment its selection is empty: after "התחל שוב" (clear, used for `books`), or after a "בחר הכל" that clears instead of selecting. Before OK the tool answers that warning with its own "אישור", notes the step, and goes on. The result is checked in the selected view as always. At OK the warning still stops the selection, because there it means that nothing is selected.
+- **Says it plainly.** When every database could not be selected, `scope_warning` starts with "Results may be limited to the books selected in your own Responsa", so the agent knows why it got 2 results instead of 2,110. If Responsa itself said "מוגבל לספרים", the reply also has `limited_to_your_books: true`.
+  - A search with `books` on a version other than 29, whose chooser fails, returns an error that says book-limited search does not work on that version yet, and asks for `doctor --no-text`.
+- **Diagnostics.** The error and the first `scope_warning` carry what the chooser saw: the step that got the message (after "בחר הכל", after a node click, in the selected view, or at OK), the top-level database names with their icon numbers before and after, the "בחר הכל" button (id, label, enabled, state, before and after its press), and what the selected view listed. `doctor` prints the same as `chooser:`, and `all_databases_box:` says how "חיפוש בכל המאגרים" was set. Database names, icon numbers and button labels only, never a book's text.
+- **What is a guess:** whether the click on the box lifts the user's selection on Responsa 33, and which of the changes above fixes the chooser there. The next `doctor --no-text` from Responsa 33 will show which step fails, if one still does.
+- Thanks to Yechiel Itamar, who reported this from Responsa 33, and to Yosef Michael Yoskovitz, whose measurement on Responsa 34 showed that the box needs a real click.
 
 ## Responsa's weekly save quota (IT-933)
 

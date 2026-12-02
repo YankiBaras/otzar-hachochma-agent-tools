@@ -42,11 +42,112 @@ namespace ResponsaMcp
             ReviewFixTests();  // IT-937
             FollowupTests(samples);   // IT-934
             SearchWindowTests();      // IT-944
+            ChooserTests();           // IT-945
             Check(Ui.FixBidi("(תלמוד ירושלמי (וילנא") == "תלמוד ירושלמי (וילנא)", "FixBidi visual parenthesis");
             Check(Ui.FixBidi("תלמוד בבלי") == "תלמוד בבלי", "FixBidi plain");
             Check(McpServer.Serialize(new Dictionary<string, object> { { "t", "גמ' <a> & b" } }) == "{\"t\":\"גמ' <a> & b\"}", "Serialize keeps ' < > & plain");
             Console.WriteLine(string.Format("{0} passed, {1} failed", passed, failed));
             return failed == 0 ? 0 : 1;
+        }
+
+        // ---- IT-945: Responsa 33 (a pilot): "בחר במאגר אחד לפחות" from the chooser, and searches limited to the user's books
+        static KeyValuePair<string, int> N(string name, int image) { return new KeyValuePair<string, int>(name, image); }
+        static void ChooserTests()
+        {
+            var full = new List<string> { "תנ\"ך", "תלמוד בבלי", "שו\"ת" };
+            // the selected view: every database listed with one image that is not "partly"
+            Check(Ui.CompareSelectedView(full, new List<KeyValuePair<string, int>> { N("תנ\"ך", 0), N("תלמוד בבלי", 0), N("שו\"ת", 0) }) == null, "selected view: everything listed, image 0");
+            Check(Ui.CompareSelectedView(full, new List<KeyValuePair<string, int>> { N("שו\"ת", 1), N("תנ\"ך", 1), N("תלמוד בבלי", 1) }) == null,
+                "selected view: another version's image for 'selected' (one image for all) is accepted, in any order");
+            string empty = Ui.CompareSelectedView(full, new List<KeyValuePair<string, int>>());
+            Check(empty != null && empty.Contains("lists 0 of 3") && empty.Contains("תלמוד בבלי"), "selected view: empty (Responsa 33's case) is never taken for everything (" + empty + ")");
+            string one = Ui.CompareSelectedView(full, new List<KeyValuePair<string, int>> { N("שו\"ת", 2) });
+            Check(one != null && one.Contains("lists 1 of 3") && one.Contains("not listed: תנ\"ך, תלמוד בבלי"), "selected view: the user's one book (" + one + ")");
+            string partly = Ui.CompareSelectedView(full, new List<KeyValuePair<string, int>> { N("תנ\"ך", 0), N("תלמוד בבלי", 2), N("שו\"ת", 0) });
+            Check(partly != null && partly.Contains("not all fully selected") && partly.Contains("0,2,0"), "selected view: a partly selected database (" + partly + ")");
+            Check(Ui.CompareSelectedView(full, new List<KeyValuePair<string, int>> { N("תנ\"ך", 2), N("תלמוד בבלי", 2), N("שו\"ת", 2) }) != null, "selected view: all 'partly' on 29's images is not everything");
+            Check(Ui.CompareSelectedView(new List<string>(), new List<KeyValuePair<string, int>>()) != null, "selected view: no tree at all is not everything");
+            var many = Enumerable.Range(1, 12).Select(i => "db" + i).ToList();
+            string cut = Ui.CompareSelectedView(many, new List<KeyValuePair<string, int>>());
+            Check(cut.Contains("db8, ...") && !cut.Contains("db9"), "selected view: at most 8 missing names, then '...'");
+
+            // the trace: names and images, the button, the step, the answered warnings
+            Check(Ui.Nodes(new[] { N("תנ\"ך", 0), N("שו\"ת", 1) }, true) == "תנ\"ך:0, שו\"ת:1" && Ui.Nodes(new[] { N("a", 0), N("b", 2) }, false) == "0,2", "trace: nodes with and without names");
+            string v = Ui.Version;
+            Ui.Version = "Responsa 33.0.0.0";
+            try
+            {
+                var tr = new Ui.ChooserTrace("select every database") { Step = "at OK", Before = "תנ\"ך:2", After = "0", SelectAll = "id 1137 'בחר הכל' enabled, state 0x0", SelectedView = "0 of 1 listed" };
+                tr.Answered.Add("after 'בחר הכל'");
+                string rep = tr.Report();
+                Check(rep == "Responsa 33.0.0.0, select every database; step: at OK; answered 'בחר במאגר אחד לפחות' (after 'בחר הכל'); top-level nodes before (name:image): תנ\"ך:2; images after: 0; 'בחר הכל': id 1137 'בחר הכל' enabled, state 0x0; selected view: 0 of 1 listed",
+                    "trace report (" + rep + ")");
+                var ce = new Ui.ChooserError("Responsa showed '': אזהרה | בחר במאגר אחד לפחות.", tr);
+                Check(ce is StuckError && ce.Problem.StartsWith("Responsa showed") && ce.Message.Contains("[chooser: Responsa 33.0.0.0, select every database; step: at OK"), "a ChooserError restarts the instance and carries the trace");
+                Check(new Ui.ChooserTrace("x").Report() == "Responsa 33.0.0.0, x; step: opening the chooser", "trace: a fresh trace names its first step");
+
+                // books on another version: said plainly, with doctor
+                string books = Tools.BooksChooserError("could not select 'מרדכי'");
+                Check(books.StartsWith("Searching only some books (books) does not work yet on Responsa 33.0.0.0") && books.Contains("could not select 'מרדכי'")
+                    && books.Contains("Nothing was searched") && books.Contains("doctor --no-text"), "books error on another version (" + books + ")");
+            }
+            finally { Ui.Version = v; }
+            Check(Ui.IsAtLeastOneWarning("אזהרה | בחר במאגר אחד לפחות.") && !Ui.IsAtLeastOneWarning("לא נמצאה כל תוצאה!") && !Ui.IsAtLeastOneWarning(null), "the 'select at least one' warning");
+
+            // the warning says first that results may be limited to the user's own books
+            string w = Tools.ChooserWarning("x", 1, null);
+            Check(w.StartsWith("Results may be limited to the books selected in your own Responsa") && w.Contains("(x)") && w.Contains("doctor --no-text")
+                && w.Contains("'חיפוש בכל המאגרים'"), "chooser warning: plain about the user's books (" + w + ")");
+
+            // IT-945 (review round 1): what the warning says about the box follows the value AllDatabasesFor gave the search
+            // and how SetAllDatabases found the box (its LastAllDatabasesBox line), never a fixed "ticked"
+            string ticked = "Responsa 33.0.0.0: 'חיפוש בכל המאגרים' ticked by a click in 108 ms";
+            string unticked = "Responsa 33.0.0.0: 'חיפוש בכל המאגרים' unticked by a click in 108 ms";
+            string wasOn = "Responsa 33.0.0.0: 'חיפוש בכל המאגרים' was already ticked";
+            string wasOff = "Responsa 33.0.0.0: 'חיפוש בכל המאגרים' was already unticked";
+            string omitted = Tools.ChooserWarning("x", Tools.AllDatabasesFor(-1, null, true), ticked);
+            Check(omitted.Contains("it ticked 'חיפוש בכל המאגרים' instead, which on some versions does not lift a book selection") && !omitted.Contains("untick"),
+                "warning, all_databases omitted after a failure: says it ticked the box (" + omitted + ")");
+            string given = Tools.ChooserWarning("x", Tools.AllDatabasesFor(1, null, true), wasOn);
+            Check(given.Contains("'חיפוש בכל המאגרים' was already ticked, which") && !given.Contains("it ticked") && !given.Contains("untick"),
+                "warning, all_databases true and the box already ticked: says it was already ticked (" + given + ")");
+            string off = Tools.ChooserWarning("x", Tools.AllDatabasesFor(0, null, true), unticked);
+            Check(off.Contains("it unticked 'חיפוש בכל המאגרים', as asked (all_databases: false), so nothing lifted a book selection") && !off.Contains("it ticked") && !off.Contains("was already"),
+                "warning, all_databases false after a failure: says it unticked the box, never that it ticked it (" + off + ")");
+            string offAlready = Tools.ChooserWarning("x", Tools.AllDatabasesFor(0, null, true), wasOff);
+            Check(offAlready.Contains("'חיפוש בכל המאגרים' was already unticked and was left so, as asked (all_databases: false)") && !offAlready.Contains("ticked 'חיפוש"),
+                "warning, all_databases false and the box already unticked: says so (" + offAlready + ")");
+            Check(Tools.BoxPhrase(-1, null) == "'חיפוש בכל המאגרים' was left as it was" && !Tools.BoxPhrase(-1, null).Contains("ticked"), "warning, no box value: claims no click");
+            // the source: the warning is built after the search ran, from `all` and this search's box line
+            string tsrc = File.ReadAllText(Path.Combine(SrcDir(), "Tools.cs"));
+            int reset = tsrc.IndexOf("Ui.LastAllDatabasesBox = null;"), ran = tsrc.IndexOf("var outcome = run(query);"), built = tsrc.IndexOf("ChooserWarning(restarted != null ? chooserProblem : chooserProblemShort, all, Ui.LastAllDatabasesBox)");
+            Check(reset > 0 && ran > reset && built > ran && CountOf(tsrc, "ChooserWarning(") == 2, "Search: the warning is built after the search, from the value passed to Ui.Search");
+            Check(Tools.LimitedWarning.StartsWith("Results may be limited to the books selected in your own Responsa"), "Responsa's own 'limited' message: the same plain start");
+
+            // "חיפוש בכל המאגרים": ticked after a chooser failure unless the agent said otherwise; books unchanged
+            Check(Tools.AllDatabasesFor(-1, null, true) == 1, "chooser failed, all_databases omitted: ticked");
+            Check(Tools.AllDatabasesFor(0, null, true) == 0 && Tools.AllDatabasesFor(1, null, true) == 1, "chooser failed, all_databases given: as given");
+            Check(Tools.AllDatabasesFor(-1, null, false) == -1, "chooser worked, omitted: left as it is (as before)");
+            Check(Tools.AllDatabasesFor(0, new List<string> { "דניאל" }, true) == 0, "books: unticked as before");
+
+            // the source: the box is set by a real click only; the chooser waits on OK strictly
+            string ui = File.ReadAllText(Path.Combine(SrcDir(), "Ui.cs"));
+            Check(!ui.Contains("Native.BM_SETCHECK") && ui.Contains("if (allDatabases >= 0) SetAllDatabases(a, allDatabases == 1);"), "Search: 'חיפוש בכל המאגרים' by SetAllDatabases, never BM_SETCHECK");
+            int at = ui.IndexOf("internal static void SetAllDatabases("), end = ui.IndexOf("public static string LastAllDatabasesBox", at);
+            string body = at >= 0 && end > at ? ui.Substring(at, end - at) : "";
+            Check(body.Contains("if (was == on)") && body.Contains("Win.Click(box);") && CountOf(body, "Win.Click(") == 1, "SetAllDatabases: one BM_CLICK, only when the state differs");
+            at = ui.IndexOf("static void ApplyChooser("); end = ui.IndexOf("static void CancelChooser(", at);
+            body = at >= 0 && end > at ? ui.Substring(at, end - at) : "";
+            Check(CountOf(body, "CheckNoMessage(pid, true)") == 2 && !body.Contains("CheckNoMessage(pid)"), "ApplyChooser: 'select at least one' at OK stays fatal");
+            at = ui.IndexOf("public static int SelectAllDatabases("); end = ui.IndexOf("internal sealed class ViewCheck", at);
+            body = at >= 0 && end > at ? ui.Substring(at, end - at) : "";
+            int ok = body.IndexOf("ApplyChooser(pid, sheet, page);"), view = body.LastIndexOf("TryReadSelectedView(");
+            Check(ok > 0 && view > 0 && view < ok && body.Contains("if (check.Diff != null) ClickMissing("), "SelectAllDatabases: the selected view is read before OK, a difference never reaches OK unclicked");
+            Check(body.Contains("catch (SearchWindowError) { throw; }") && body.Contains("throw new ChooserError(e.Message, tr)"), "SelectAllDatabases: a chooser failure carries the trace; a search-window timeout stays itself");
+            string tools = File.ReadAllText(Path.Combine(SrcDir(), "Tools.cs"));
+            Check(tools.Contains("if (Tested()) throw;") && tools.Contains("throw new ToolError(BooksChooserError(e.Message));"), "books: the tested version keeps 'try again', another version gets the plain error");
+            string prog = File.ReadAllText(Path.Combine(SrcDir(), "Program.cs"));
+            Check(CountOf(prog, "Chooser(o);") == 3, "doctor prints the chooser trace on success and on both error paths");
         }
 
         // ---- IT-944: Responsa 34 shows its search window after 7-16 s (a pilot's measurement); the tool waits up to 60 s
@@ -1140,8 +1241,8 @@ o\such\RESPONSA.exe");
             Check(sn != null && sn.Contains("all databases") && sn.Contains("not changed"), "scope note: the user's own limit lifted: says all databases, and that theirs was not changed");
             Check(Tools.SaysLimited(new List<string> { "מידע: לא נמצאה כל תוצאה!\nשים לב: החיפוש מוגבל לספרים.\nהאם ברצונך לחפש בכל המאגרים?" }), "scope: Responsa's 'מוגבל לספרים' message is recognized (as measured on 29)");
             Check(!Tools.SaysLimited(new List<string> { "מידע: לא נמצאה כל תוצאה!" }) && !Tools.SaysLimited(null), "scope: other messages are not a limit");
-            string cw = Tools.ChooserWarning("Responsa 33.0.0.0: the database chooser has no control 1002");
-            Check(cw.Contains("control 1002") && cw.Contains("limited to them too") && cw.Contains("doctor"), "scope: a chooser that differs on another version: the search runs, with a warning that names the problem");
+            string cw = Tools.ChooserWarning("Responsa 33.0.0.0: the database chooser has no control 1002", 1, null);
+            Check(cw.Contains("control 1002") && cw.Contains("limited to the books selected in your own Responsa") && cw.Contains("doctor"), "scope: a chooser that differs on another version: the search runs, with a warning that names the problem");
 
             // the real schema of search
             var defs = ToolDefs.Build(null);

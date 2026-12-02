@@ -52,6 +52,10 @@ namespace ResponsaMcp
                 foreach (var c in cases) Run(ui, host, root, c.Mode, c.Typed, c.Want);
                 // IT-892: Responsa 33's results-by-database window
                 foreach (var m in new[] { "bydb", "bydb-nook", "bydb-stays" }) ByDatabase(ui, host, root, m);
+                // IT-945: "חיפוש בכל המאגרים" by a real click, and Responsa 33's "בחר במאגר אחד לפחות"
+                foreach (var m in new[] { "checkbox", "checkbox-disabled", "checkbox-deaf" }) CheckBox(ui, host, root, m);
+                AtLeastOne(ui, host, root, false);
+                AtLeastOne(ui, host, root, true);
             }
             finally
             {
@@ -115,6 +119,121 @@ namespace ResponsaMcp
                 }
                 if (mode == "bydb-stays")
                     Check(outcome == "stuck" && pressed == "PRESSED|1|&אישור PRESSED|1|&אישור" && error.Contains("did not close"), name + "אישור twice, never another button, then a StuckError (" + pressed + ")");
+                return 0;
+            }, 60000);
+        }
+
+        /// <summary>IT-945: starts the host on the private desktop and waits for its window; Zero handles if it failed.</summary>
+        static Native.PROCESS_INFORMATION StartHost(UiThread ui, string host, string dir, string mode, string log, Func<IntPtr, bool> match, out IntPtr w)
+        {
+            w = IntPtr.Zero;
+            var si = new Native.STARTUPINFO(); si.cb = Marshal.SizeOf(si); si.lpDesktop = "WinSta0\\" + ui.DesktopName;
+            Native.PROCESS_INFORMATION pi;
+            string cmd = "\"" + host + "\" " + mode + " \"" + dir + "\" \"" + log + "\"";
+            if (!Native.CreateProcess(host, cmd, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, dir, ref si, out pi)) return pi;
+            Native.CloseHandle(pi.hThread);
+            var sw = Stopwatch.StartNew();
+            while (w == IntPtr.Zero && sw.ElapsedMilliseconds < 10000)
+            {
+                w = Win.VisibleTops((uint)pi.dwProcessId).FirstOrDefault(match);
+                if (w == IntPtr.Zero) System.Threading.Thread.Sleep(100);
+            }
+            return pi;
+        }
+        static void StopHost(Native.PROCESS_INFORMATION pi, int waitMs)
+        {
+            if (pi.hProcess == IntPtr.Zero) return;
+            if (Native.WaitForSingleObject(pi.hProcess, (uint)waitMs) != Native.WAIT_OBJECT_0) Native.TerminateProcess(pi.hProcess, 1);
+            Native.CloseHandle(pi.hProcess);
+        }
+        static string[] Log(string log) { return File.Exists(log) ? File.ReadAllLines(log) : new string[0]; }
+
+        /// <summary>
+        /// IT-945: drives Ui.SetAllDatabases against the host's "חיפוש בכל המאגרים". checkbox: ticking clicks once (the
+        /// parent gets BN_CLICKED, the box shows ticked), ticking again does not click, unticking clicks once more.
+        /// checkbox-disabled: no click, a StuckError that names the version. checkbox-deaf: one click reaches the parent,
+        /// the box keeps its state, a StuckError ("did not take the click").
+        /// </summary>
+        static void CheckBox(UiThread ui, string host, string root, string mode)
+        {
+            string dir = Path.Combine(root, mode);
+            Directory.CreateDirectory(dir);
+            string log = Path.Combine(dir, "host.log"), name = mode + ": ";
+            ui.Run(delegate ()
+            {
+                IntPtr w;
+                var pi = StartHost(ui, host, dir, mode, log, h => Win.Text(h) == "חיפוש מתקדם", out w);
+                if (w == IntPtr.Zero) { Check(false, name + "the host window did not open"); StopHost(pi, 0); return 0; }
+                IntPtr box = Win.Kid(w, Ids.AllDatabases);
+                Func<long> state = () => (long)Win.Send(box, Native.BM_GETCHECK, 0, 0);
+                Func<string, string> error = delegate (string on)
+                {
+                    try { Ui.SetAllDatabases(w, on == "on"); return null; }
+                    catch (StuckError e) { Console.WriteLine("    " + e.Message); return e.Message; }
+                };
+                if (mode == "checkbox")
+                {
+                    string e1 = error("on");
+                    System.Threading.Thread.Sleep(300);
+                    Check(e1 == null && state() == 1 && Log(log).Length == 1, name + "ticked by one click that reached the parent as BN_CLICKED (" + string.Join(" ", Log(log)) + ")");
+                    string e2 = error("on");
+                    System.Threading.Thread.Sleep(300);
+                    Check(e2 == null && state() == 1 && Log(log).Length == 1, name + "already ticked: no click");
+                    Check(Ui.LastAllDatabasesBox.Contains("already ticked"), name + "doctor's line says it was already ticked (" + Ui.LastAllDatabasesBox + ")");
+                    string e3 = error("off");
+                    System.Threading.Thread.Sleep(300);
+                    Check(e3 == null && state() == 0 && Log(log).Length == 2, name + "unticked by one more click (" + string.Join(" ", Log(log)) + ")");
+                }
+                if (mode == "checkbox-disabled")
+                {
+                    string e = error("on");
+                    System.Threading.Thread.Sleep(300);
+                    Check(e != null && e.Contains(Ui.Version) && e.Contains("disabled") && Log(log).Length == 0 && state() == 0, name + "a StuckError naming the version, no click");
+                }
+                if (mode == "checkbox-deaf")
+                {
+                    string e = error("on");
+                    Check(e != null && e.Contains(Ui.Version) && e.Contains("did not take the click") && state() == 0, name + "the box kept its state: a StuckError naming the version");
+                    Check(Log(log).Length == 1, name + "the click did reach the parent once, never repeated (" + string.Join(" ", Log(log)) + ")");
+                }
+                Native.PostMessage(w, Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                StopHost(pi, 500);
+                return 0;
+            }, 60000);
+        }
+
+        /// <summary>
+        /// IT-945: Ui.CheckNoMessage and Responsa 33's "בחר במאגר אחד לפחות" while a chooser trace is open. Before OK
+        /// (atOk false): answered by its own "אישור", the step noted in the trace, no error. At OK: a StuckError that
+        /// names the message and the step, and nothing is pressed.
+        /// </summary>
+        static void AtLeastOne(UiThread ui, string host, string root, bool atOk)
+        {
+            string mode = "atleastone";
+            string dir = Path.Combine(root, mode + (atOk ? "-ok" : "-step"));
+            Directory.CreateDirectory(dir);
+            string log = Path.Combine(dir, "host.log"), name = mode + (atOk ? " at OK: " : " before OK: ");
+            ui.Run(delegate ()
+            {
+                IntPtr w;
+                var pi = StartHost(ui, host, dir, mode, log, h => Win.Class(h) == "#32770" && Win.DialogMessage(h).Contains("לפחות"), out w);
+                if (w == IntPtr.Zero) { Check(false, name + "the host window did not open"); StopHost(pi, 0); return 0; }
+                var tr = new Ui.ChooserTrace("select every database") { Step = atOk ? "at OK" : "after 'התחל שוב'" };
+                Ui.LastChooser = tr;
+                string error = null;
+                try { Ui.CheckNoMessage((uint)pi.dwProcessId, atOk); }
+                catch (StuckError e) { error = e.Message; Console.WriteLine("    " + e.Message); }
+                bool exited = Native.WaitForSingleObject(pi.hProcess, 3000) == Native.WAIT_OBJECT_0;
+                if (!atOk)
+                {
+                    Check(error == null && exited && string.Join(" ", Log(log)) == "PRESSED|1", name + "answered by its own אישור (" + string.Join(" ", Log(log)) + ")");
+                    Check(tr.Answered.Count == 1 && tr.Report().Contains("answered 'בחר במאגר אחד לפחות' (after 'התחל שוב')"), name + "the trace names the step (" + tr.Report() + ")");
+                }
+                else
+                    Check(error != null && error.Contains("בחר במאגר אחד לפחות") && error.Contains("(at OK)") && Log(log).Length == 0 && !exited,
+                        name + "a StuckError with the message and the step, nothing pressed");
+                tr.Finished = true;
+                StopHost(pi, 0);
                 return 0;
             }, 60000);
         }
