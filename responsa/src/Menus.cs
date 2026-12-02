@@ -160,6 +160,38 @@ namespace ResponsaMcp
             return r;
         }
 
+        /// <summary>
+        /// IT-952: whether a menu item can show what the user has open, so `doctor` leaves it out of `menus_not_matched`
+        /// (pilots post that output on a public forum; a pilot's Responsa 33 listed "חלון > 1 תלמוד בבלי ..." and
+        /// "חלון > 8 נמצאו 2068 תוצאות"): MFC's numbered list of open windows (ids 0xFF00 and up, AFX_IDM_FIRST_MDICHILD),
+        /// any item in a "חלון" menu whose text starts with a digit, and any item that reads as a result count.
+        /// Command names, such as "חלון > סדר", stay.
+        /// </summary>
+        public static bool ShowsOpenWindow(string path, int id)
+        {
+            if (id >= 0xFF00 && id <= 0xFFFF) return true;
+            var parts = (path ?? "").Split(new[] { " > " }, StringSplitOptions.None);
+            string last = parts[parts.Length - 1];
+            if (parts.Length > 1 && parts[parts.Length - 2] == "חלון" && last.Length > 0 && char.IsDigit(last[0])) return true;
+            return System.Text.RegularExpressions.Regex.IsMatch(path ?? "", @"נמצא(ו|ה)\s|\d+\s*תוצאות");
+        }
+
+        /// <summary>IT-952: Describe without the items of ShowsOpenWindow; a last line says how many were left out.</summary>
+        public static List<string> DescribePublic(MenuNode root)
+        {
+            var r = new List<string>();
+            int left = 0;
+            foreach (var line in Describe(root))
+            {
+                int eq = line.LastIndexOf(" = ", StringComparison.Ordinal);
+                int id; int.TryParse(eq >= 0 ? line.Substring(eq + 3) : "", out id);
+                if (ShowsOpenWindow(eq >= 0 ? line.Substring(0, eq) : line, id)) left++;
+                else r.Add(line);
+            }
+            if (left > 0) r.Add("(" + left + " item(s) naming open windows left out)");
+            return r;
+        }
+
         /// <summary>Resolves `cmd` in the menu of pid's main window now (the window to act on must be the active one).</summary>
         public static Resolved Resolve(uint pid, MenuCommand cmd)
         {
@@ -168,7 +200,8 @@ namespace ResponsaMcp
             var r = Choose(menu, cmd);
             Last[cmd.Name] = r.How;
             // what the menu held when a command was not found by its text, for `doctor` (menu texts and ids only)
-            if (!r.ByText && menu != null) Unmatched[cmd.Name] = Describe(menu).Cast<object>().ToList();
+            // IT-952: without the titles of open windows (DescribePublic)
+            if (!r.ByText && menu != null) Unmatched[cmd.Name] = DescribePublic(menu).Cast<object>().ToList();
             Ui.Trace("command " + cmd.Name + ": " + r.How);
             return r;
         }

@@ -15,6 +15,7 @@
 //   bydb[-nook|-stays]  IT-892: Responsa 33's "רשימת תוצאות לפי מאגרים" window (see ByDatabase); no Save As window
 //   checkbox[-disabled|-deaf]  IT-945: the "חיפוש בכל המאגרים" box (see CheckBox)
 //   atleastone          IT-945: Responsa 33's "בחר במאגר אחד לפחות" warning (see AtLeastOne)
+//   okwarn-closes|-stays|-twice|-other  IT-952: the chooser and a warning at its OK (see OkWarn)
 // Args: <mode> <folder> <log file>. The folder is the initial folder and the only place it writes besides the
 // chosen path; the driver only ever gives paths inside its own scratch folder.
 using System;
@@ -193,6 +194,48 @@ static class SaveAsHost
         return 0;
     }
 
+    /// <summary>
+    /// IT-952: a "#32770" window titled "ניהול המאגרים" (the chooser, after its OK was pressed) and a warning box as in
+    /// AtLeastOne. Every press is logged as PRESSED|id. "okwarn-closes": answering the warning closes the chooser (as
+    /// Responsa 31 and 33 seem to). "okwarn-stays": the chooser stays open. "okwarn-twice": a second warning comes, then
+    /// the chooser closes. "okwarn-other": the warning reads "אזהרה | החיפוש מוגבל לספרים." instead.
+    /// </summary>
+    static int OkWarn(string mode, string log)
+    {
+        const int WS_POPUP = unchecked((int)0x80000000), WS_VISIBLE = 0x10000000, WS_CAPTION = 0xC00000, WS_CHILD = 0x40000000;
+        IntPtr chooser = CreateWindowEx(0, "#32770", "ניהול המאגרים", WS_POPUP | WS_VISIBLE | WS_CAPTION, 50, 50, 500, 400, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        int boxes = 0;
+        WndProc proc = null;
+        var prevs = new System.Collections.Generic.Dictionary<IntPtr, IntPtr>();
+        Action show = null;
+        show = () =>
+        {
+            boxes++;
+            IntPtr d = CreateWindowEx(0, "#32770", "", WS_POPUP | WS_VISIBLE | WS_CAPTION, 100, 100, 300, 150, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            CreateWindowEx(0, "Static", "אזהרה", WS_CHILD | WS_VISIBLE, 10, 10, 260, 20, d, (IntPtr)1100, IntPtr.Zero, IntPtr.Zero);
+            CreateWindowEx(0, "Static", mode == "okwarn-other" ? "החיפוש מוגבל לספרים." : "בחר במאגר אחד לפחות.", WS_CHILD | WS_VISIBLE, 10, 35, 260, 20, d, (IntPtr)1101, IntPtr.Zero, IntPtr.Zero);
+            CreateWindowEx(0, "Button", "אישור", WS_CHILD | WS_VISIBLE, 10, 70, 90, 26, d, (IntPtr)1, IntPtr.Zero, IntPtr.Zero);
+            prevs[d] = SetWindowLong(d, -4 /* GWL_WNDPROC */, proc);
+        };
+        proc = (h, m, wp, lp) =>
+        {
+            if (m == 0x111 /* WM_COMMAND */)
+            {
+                File.AppendAllText(log, "PRESSED|" + ((int)wp & 0xFFFF) + "\r\n");
+                DestroyWindow(h);
+                if (mode == "okwarn-twice" && boxes == 1) show();
+                else if (mode != "okwarn-stays") DestroyWindow(chooser);
+                return IntPtr.Zero;
+            }
+            return CallWindowProc(prevs[h], h, m, wp, lp);
+        };
+        show();
+        MSG msg;
+        while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) { TranslateMessage(ref msg); DispatchMessage(ref msg); }
+        GC.KeepAlive(proc);
+        return 0;
+    }
+
     static string Class(IntPtr h) { var sb = new StringBuilder(256); GetClassName(h, sb, 256); return sb.ToString(); }
     static string Text(IntPtr h) { var sb = new StringBuilder(2048); SendMessage(h, 0x0D, (IntPtr)2048, sb); return sb.ToString(); }
 
@@ -223,6 +266,7 @@ static class SaveAsHost
         if (mode.StartsWith("bydb")) return ByDatabase(mode, log);   // IT-892
         if (mode.StartsWith("checkbox")) return CheckBox(mode, log);   // IT-945
         if (mode == "atleastone") return AtLeastOne(log);             // IT-945
+        if (mode.StartsWith("okwarn")) return OkWarn(mode, log);      // IT-952
         bool classic = mode.StartsWith("classic");
         var buf = Marshal.AllocHGlobal(2 * 2048);
         var init = Encoding.Unicode.GetBytes("respsrch\0"); Marshal.Copy(init, 0, buf, init.Length);

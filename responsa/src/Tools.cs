@@ -57,6 +57,7 @@ namespace ResponsaMcp
         bool toolBooks;                                           // the selection that is not "all" is the tool's own books scope
         string chooserProblem;                                    // IT-892: selecting every database failed on this server (never tried again)
         string chooserProblemShort;                               // IT-945: the same without the chooser trace, for later warnings
+        bool warnedAtOk;                                          // IT-952: this instance's chooser warned at OK and still applied (Ui.ChooserTrace.WarnedAtOk)
         readonly BookIndexCache bookIndex = new BookIndexCache(); // IT-789: names of the database tree, read once
 
         sealed class SearchState { public int Id; public string Query; public int Total; public IntPtr Window; }
@@ -97,13 +98,13 @@ namespace ResponsaMcp
         {
             if (restartNeeded) Restart();
             if (restartNeeded) throw new ToolError("the previous private Responsa has not exited yet; try again in a moment");
-            if (!inst.Alive) { searches.Clear(); allSelected = false; toolBooks = false; }
+            if (!inst.Alive) { searches.Clear(); allSelected = false; toolBooks = false; warnedAtOk = false; }
             inst.EnsureRunning();
         }
         void Restart()
         {
             searches.Clear();
-            allSelected = false; toolBooks = false;
+            allSelected = false; toolBooks = false; warnedAtOk = false;
             restartNeeded = !inst.Stop();
         }
         void CheckHealth()
@@ -349,6 +350,7 @@ namespace ResponsaMcp
                         int widened = ui.Run(delegate () { return Ui.SelectAllDatabases((uint)pid); }, 120000 + Ui.OpenAdvancedMs);   // IT-944
                         scopeNote = ScopeNote(widened, toolBooks);
                         allSelected = true; toolBooks = false;
+                        warnedAtOk = Ui.LastChooser != null && Ui.LastChooser.WarnedAtOk;   // IT-952
                     }
                     catch (StuckError e)
                     {
@@ -369,7 +371,10 @@ namespace ResponsaMcp
                 }
                 // IT-945: without the chooser, "חיפוש בכל המאגרים" (now a real click) is the only way left to lift the
                 // user's own selection; it is ticked unless the agent asked for it unticked
-                int all = AllDatabasesFor(allDatabases, books, chooserProblem != null);
+                // IT-952: also after the warning at OK that was answered (31 and 33): the selection was applied by the
+                // evidence, and the box is ticked as well, unless the agent asked otherwise (on those versions the box
+                // lifted a pilot's own book selection: 219 and 2,068 results on a restarted instance)
+                int all = AllDatabasesFor(allDatabases, books, chooserProblem != null || warnedAtOk);
                 Func<string, Ui.SearchOutcome> run = q => ui.Run(delegate () { return Ui.Search((uint)pid, q, all, timeoutSec); }, (timeoutSec + 30) * 1000 + Ui.OpenAdvancedMs);   // IT-944: timeoutSec starts after the search window is open
                 Ui.LastAllDatabasesBox = null;   // IT-945 (review round 1): the line of this search only, for the warning below
                 var outcome = run(query);

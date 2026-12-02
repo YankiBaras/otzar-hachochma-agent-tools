@@ -498,22 +498,67 @@ namespace ResponsaMcp
         public static bool IsAtLeastOneWarning(string message) { return (message ?? "").Contains("בחר במאגר אחד לפחות"); }
 
         /// <summary>
+        /// IT-952: the warning is exactly Responsa's "בחר במאגר אחד לפחות" (DialogMessage parts, with an optional "אזהרה"
+        /// heading and a final dot), and nothing else: a longer or another message is never taken for it.
+        /// </summary>
+        public static bool IsExactlyAtLeastOne(string message)
+        {
+            var parts = (message ?? "").Split('|').Select(p => p.Trim()).Where(p => p.Length > 0 && p != "אזהרה").ToList();
+            return parts.Count == 1 && parts[0].TrimEnd('.', ' ') == "בחר במאגר אחד לפחות";
+        }
+
+        /// <summary>
+        /// IT-952: whether "בחר במאגר אחד לפחות" at the chooser's OK is answered instead of failing. Pilots' Responsa 31 and
+        /// 33 showed it at OK although Responsa's own selected view, read just before, listed every database. It is
+        /// accepted only then (viewListedAll: the view was read and CompareSelectedView found no difference), only the
+        /// exact message, and only once (OkWarning.Box); the chooser must then close by itself without another message
+        /// (ApplyChooser), or it stays a failure.
+        /// </summary>
+        public static bool AcceptAtOkWarning(string message, bool viewListedAll)
+        {
+            return viewListedAll && IsExactlyAtLeastOne(message);
+        }
+
+        /// <summary>IT-952: what ApplyChooser allows at OK, and the warning box it answered (Z: none).</summary>
+        internal sealed class OkWarning
+        {
+            public bool ViewListedAll;
+            public IntPtr Box = Z;
+            public bool Answered { get { return Box != Z; } }
+        }
+
+        /// <summary>
         /// A dialog of ours other than the search dialog and the chooser (a warning): fatal for this operation.
         /// IT-945: except Responsa's "בחר במאגר אחד לפחות" before OK (atOk false). A version that warns the moment its
         /// selection is empty (after "התחל שוב", or a "בחר הכל" that clears) shows it in the middle of a selection the tool
         /// is still making; it is answered (its own OK) and noted in the trace, and the selection is read back from the
         /// selected view before OK as always. At OK it stays fatal: there it means the selection really is empty.
         /// </summary>
-        internal static void CheckNoMessage(uint pid, bool atOk = false)
+        internal static void CheckNoMessage(uint pid, bool atOk = false, OkWarning okWarning = null)
         {
             foreach (var d in Win.Dialogs(pid))
             {
+                // IT-952: a window closed since the list was taken (the chooser, once the warning at OK was answered,
+                // reads as an untitled box with no text: a dialog test caught it taken for a message)
+                if (!Native.IsWindow(d)) continue;
                 if (IsSearchDialog(d) || IsIyun(d) || IsChooser(d)) continue;
+                // IT-952: the warning already answered at OK, while it is still closing
+                if (okWarning != null && d == okWarning.Box) continue;
                 // Measured: the "הקובץ נשמר" box of an earlier save can still appear after SaveVia returned. Harmless.
                 if (Win.DialogMessage(d).Contains("הקובץ נשמר")) { Dismiss(d); continue; }
                 string fatal = FatalText(d);
                 if (fatal != null) throw new FatalDialogError(fatal);
                 var t = LastChooser;
+                // IT-952: at OK, the one "בחר במאגר אחד לפחות" of Responsa 31 and 33 when the selected view had listed every
+                // database (AcceptAtOkWarning): answered by its own button and noted; the caller still needs the chooser to close
+                if (atOk && okWarning != null && okWarning.Box == Z && AcceptAtOkWarning(Win.DialogMessage(d), okWarning.ViewListedAll))
+                {
+                    okWarning.Box = d;
+                    Dismiss(d);
+                    if (t != null) t.Answered.Add("at OK");
+                    Thread.Sleep(300);
+                    continue;
+                }
                 if (!atOk && t != null && !t.Finished && IsAtLeastOneWarning(Win.DialogMessage(d)))
                 {
                     Dismiss(d);
@@ -538,6 +583,7 @@ namespace ResponsaMcp
         {
             public string Operation, Step = "opening the chooser", Before, After, SelectAll, SelectedView, Result;
             public bool Finished;
+            public bool WarnedAtOk;   // IT-952: "בחר במאגר אחד לפחות" at OK was answered as allowed, and the chooser closed
             public readonly List<string> Answered = new List<string>();   // steps after which "בחר במאגר אחד לפחות" was answered
             public ChooserTrace(string operation) { Operation = operation; }
             public string Report()
@@ -629,15 +675,31 @@ namespace ResponsaMcp
             return page;
         }
 
-        /// <summary>Presses the chooser's OK and waits for it to close, with no message shown.</summary>
-        static void ApplyChooser(uint pid, IntPtr sheet, IntPtr page)
+        /// <summary>
+        /// Presses the chooser's OK and waits for it to close, with no message shown. IT-952: `ok` (null: none) allows
+        /// the one "בחר במאגר אחד לפחות" of AcceptAtOkWarning; returns whether it was answered.
+        /// </summary>
+        static bool ApplyChooser(uint pid, IntPtr sheet, IntPtr page, OkWarning ok = null)
         {
             Win.Press(page, Ids.DbOk);
+            return WaitChooserClosed(pid, sheet, ok);
+        }
+
+        /// <summary>
+        /// IT-952: after OK, waits up to 8 s for the chooser (sheet) to close. Any message is a StuckError, except the one
+        /// warning `ok` allows. A chooser still open after that warning was answered is a failure: the selection was not
+        /// shown to be applied, and nothing else (Cancel, another OK) is tried. Internal for the dialog test.
+        /// </summary>
+        internal static bool WaitChooserClosed(uint pid, IntPtr sheet, OkWarning ok)
+        {
             var sw = Stopwatch.StartNew();
-            while (Native.IsWindow(sheet) && Native.IsWindowVisible(sheet) && sw.ElapsedMilliseconds < 8000) { Thread.Sleep(150); CheckNoMessage(pid, true); }
-            if (Native.IsWindow(sheet) && Native.IsWindowVisible(sheet)) throw new StuckError("the database chooser did not close");
+            while (Native.IsWindow(sheet) && Native.IsWindowVisible(sheet) && sw.ElapsedMilliseconds < 8000) { Thread.Sleep(150); CheckNoMessage(pid, true, ok); }
+            bool answered = ok != null && ok.Answered;
+            if (Native.IsWindow(sheet) && Native.IsWindowVisible(sheet))
+                throw new StuckError("the database chooser did not close" + (answered ? " after Responsa's 'בחר במאגר אחד לפחות' at OK was answered" : ""));
             Thread.Sleep(200);
-            CheckNoMessage(pid, true);
+            CheckNoMessage(pid, true, ok);
+            return answered;
         }
 
         /// <summary>Closes the chooser without applying it (Cancel), if it is still open.</summary>
@@ -723,10 +785,24 @@ namespace ResponsaMcp
                         if (check.Diff != null) ClickMissing(pid, page, tree, names, check, tr);
                     }
                 }
+                // IT-952: the view listed every database (ClickMissing throws otherwise), when it could be read at all
+                bool listedAll = check.Read;
+                // IT-952: OK from the full tree, as a person presses it (a pilot's Responsa 33 gave no warning so) and as
+                // before IT-945; the tool was pressing it in the selected view, where 31 and 33 warned
+                if (SelectedView(page))
+                {
+                    tr.Step = "back to the full tree before OK";
+                    Win.Press(page, Ids.DbSelectedView);
+                    WaitView(page, false);
+                    CheckNoMessage(pid);
+                }
                 tr.Step = "at OK";
-                ApplyChooser(pid, sheet, page);
+                var ok = new OkWarning { ViewListedAll = listedAll };
+                bool warned = ApplyChooser(pid, sheet, page, ok);
                 done = true;
-                tr.Result = "every database selected (" + changed + " changed)" + (check.Read ? "" : "; the selected view could not be read");
+                tr.WarnedAtOk = warned;
+                tr.Result = "every database selected (" + changed + " changed)" + (check.Read ? "" : "; the selected view could not be read")
+                    + (warned ? "; Responsa said 'בחר במאגר אחד לפחות' at OK although its selected view listed every database: answered, and the chooser closed" : "");
                 tr.Finished = true;
                 return changed;
             }

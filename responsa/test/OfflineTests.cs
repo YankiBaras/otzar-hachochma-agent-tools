@@ -211,18 +211,77 @@ namespace ResponsaMcp
             int at = ui.IndexOf("internal static void SetAllDatabases("), end = ui.IndexOf("public static string LastAllDatabasesBox", at);
             string body = at >= 0 && end > at ? ui.Substring(at, end - at) : "";
             Check(body.Contains("if (was == on)") && body.Contains("Win.Click(box);") && CountOf(body, "Win.Click(") == 1, "SetAllDatabases: one BM_CLICK, only when the state differs");
-            at = ui.IndexOf("static void ApplyChooser("); end = ui.IndexOf("static void CancelChooser(", at);
+            // IT-952: at OK every message is fatal except the one AcceptAtOkWarning allows (ok); SelectBooks passes none
+            at = ui.IndexOf("static bool ApplyChooser("); end = ui.IndexOf("static void CancelChooser(", at);
             body = at >= 0 && end > at ? ui.Substring(at, end - at) : "";
-            Check(CountOf(body, "CheckNoMessage(pid, true)") == 2 && !body.Contains("CheckNoMessage(pid)"), "ApplyChooser: 'select at least one' at OK stays fatal");
+            Check(CountOf(body, "CheckNoMessage(pid, true, ok)") == 2 && !body.Contains("CheckNoMessage(pid)") && CountOf(body, "Win.Press(") == 1 && !body.Contains("DbCancel"),
+                "ApplyChooser: OK once, every message at OK checked with the allowance only, never Cancel or OK again");
+            Check(ui.Contains("ApplyChooser(pid, sheet, page);") && CountOf(ui, "ApplyChooser(pid, sheet, page, ok)") == 1, "ApplyChooser: only SelectAllDatabases allows the warning; SelectBooks keeps it fatal");
             at = ui.IndexOf("public static int SelectAllDatabases("); end = ui.IndexOf("internal sealed class ViewCheck", at);
             body = at >= 0 && end > at ? ui.Substring(at, end - at) : "";
-            int ok = body.IndexOf("ApplyChooser(pid, sheet, page);"), view = body.LastIndexOf("TryReadSelectedView(");
+            int ok = body.IndexOf("ApplyChooser(pid, sheet, page, ok)"), view = body.LastIndexOf("TryReadSelectedView("), back = body.IndexOf("back to the full tree before OK");
             Check(ok > 0 && view > 0 && view < ok && body.Contains("if (check.Diff != null) ClickMissing("), "SelectAllDatabases: the selected view is read before OK, a difference never reaches OK unclicked");
+            Check(back > view && back < ok && body.Contains("bool listedAll = check.Read;") && body.Contains("ViewListedAll = listedAll"),
+                "SelectAllDatabases (IT-952): back to the full tree before OK; the warning allowed only when the view was read");
             Check(body.Contains("catch (SearchWindowError) { throw; }") && body.Contains("throw new ChooserError(e.Message, tr)"), "SelectAllDatabases: a chooser failure carries the trace; a search-window timeout stays itself");
             string tools = File.ReadAllText(Path.Combine(SrcDir(), "Tools.cs"));
             Check(tools.Contains("if (Tested()) throw;") && tools.Contains("throw new ToolError(BooksChooserError(e.Message));"), "books: the tested version keeps 'try again', another version gets the plain error");
             string prog = File.ReadAllText(Path.Combine(SrcDir(), "Program.cs"));
             Check(CountOf(prog, "Chooser(o);") == 3, "doctor prints the chooser trace on success and on both error paths");
+            ChooserOkWarningTests(tools);
+        }
+
+        /// <summary>IT-952: "בחר במאגר אחד לפחות" at OK on Responsa 31 and 33, and the doctor menu filter.</summary>
+        static void ChooserOkWarningTests(string tools)
+        {
+            // the exact message only
+            Check(Ui.IsExactlyAtLeastOne("אזהרה | בחר במאגר אחד לפחות.") && Ui.IsExactlyAtLeastOne("בחר במאגר אחד לפחות") && Ui.IsExactlyAtLeastOne(" אזהרה |  בחר במאגר אחד לפחות. "),
+                "exact warning: as Responsa 31 and 33 showed it, with or without the heading and the dot");
+            Check(!Ui.IsExactlyAtLeastOne("אזהרה | בחר במאגר אחד לפחות. | החיפוש מוגבל לספרים") && !Ui.IsExactlyAtLeastOne("שגיאה | בחר במאגר אחד לפחות.")
+                && !Ui.IsExactlyAtLeastOne("לא נבחר מאגר. בחר במאגר אחד לפחות") && !Ui.IsExactlyAtLeastOne("") && !Ui.IsExactlyAtLeastOne(null),
+                "exact warning: a longer or another message is never taken for it");
+            // accepted only when the selected view had listed every database
+            Check(Ui.AcceptAtOkWarning("אזהרה | בחר במאגר אחד לפחות.", true), "at OK: accepted when the view listed every database");
+            Check(!Ui.AcceptAtOkWarning("אזהרה | בחר במאגר אחד לפחות.", false), "at OK: fatal when the view did not list everything or could not be read");
+            Check(!Ui.AcceptAtOkWarning("אזהרה | מוגבל לספרים", true) && !Ui.AcceptAtOkWarning("שגיאה פנימית", true), "at OK: any other message stays fatal");
+            var okw = new Ui.OkWarning { ViewListedAll = true };
+            Check(!okw.Answered, "at OK: nothing answered before a warning");
+
+            // the trace says so in its result
+            var tr = new Ui.ChooserTrace("select every database") { Step = "at OK", WarnedAtOk = true, Result = "every database selected (21 changed); Responsa said 'בחר במאגר אחד לפחות' at OK although its selected view listed every database: answered, and the chooser closed" };
+            tr.Answered.Add("at OK");
+            Check(tr.Report().Contains("answered 'בחר במאגר אחד לפחות' (at OK)") && tr.Report().Contains("result: every database selected"), "trace: the answered warning at OK and the result (" + tr.Report() + ")");
+
+            // the search after it: no scope_warning, the box ticked unless the agent said otherwise, reset with the instance
+            Check(tools.Contains("int all = AllDatabasesFor(allDatabases, books, chooserProblem != null || warnedAtOk);"), "Search: after the answered warning the box is ticked as well (unless asked otherwise)");
+            Check(tools.Contains("warnedAtOk = Ui.LastChooser != null && Ui.LastChooser.WarnedAtOk;") && CountOf(tools, "warnedAtOk = false") == 2,
+                "Search: the flag is set from the trace after success and cleared with the instance");
+            int sel = tools.IndexOf("warnedAtOk = Ui.LastChooser"), problem = tools.IndexOf("chooserProblem = e.Message;");
+            Check(sel > 0 && problem > sel && !tools.Substring(sel, problem - sel).Contains("restarted ="), "Search: the answered warning neither sets chooserProblem nor restarts");
+            Check(Tools.AllDatabasesFor(-1, null, true) == 1 && Tools.AllDatabasesFor(0, null, true) == 0, "Search: ticked when omitted, unticked when asked");
+
+            // doctor: menus_not_matched without the titles of open windows (a pilot's Responsa 33 menu)
+            var menu33 = new MenuNode()
+                .Popup("&קובץ", new MenuNode().Popup("&שמור", new MenuNode().Add("הקטע הנבחר", 32828).Add("חלון", 32834).Add("עמוד", 34415).Add("כל העמודים", 34218)))
+                .Popup("&חלון", new MenuNode().Add("&סדר", 57649).Add("סגור הכל", 32854).Add("&1 תלמוד בבלי מסכת פסחים דף טו עמוד א", 65280)
+                    .Add("&8 נמצאו 2068 תוצאות    1-3", 65287).Add("&5 נמצאה תוצאה אחת    1-1", 65284))
+                .Popup("עריכה", new MenuNode().Add("העבר סימונים לחלון תוצאות חיפוש", 34889))
+                .Popup("עזרה", new MenuNode().Popup("ספרים חדשים", new MenuNode().Add("מה חדש מגירסה 32", 33281)));
+            var pub = MenuCommands.DescribePublic(menu33);
+            string all = string.Join("\n", pub.ToArray());
+            Check(!all.Contains("פסחים") && !all.Contains("2068") && !all.Contains("תוצאה אחת") && !all.Contains("6528"), "doctor menus: no window titles or result counts (" + all + ")");
+            Check(all.Contains("חלון > סדר = 57649") && all.Contains("חלון > סגור הכל = 32854") && all.Contains("קובץ > שמור > כל העמודים = 34218")
+                && all.Contains("עריכה > העבר סימונים לחלון תוצאות חיפוש = 34889") && all.Contains("עזרה > ספרים חדשים > מה חדש מגירסה 32 = 33281"),
+                "doctor menus: command names stay");
+            Check(pub[pub.Count - 1] == "(3 item(s) naming open windows left out)", "doctor menus: says how many were left out");
+            Check(MenuCommands.ShowsOpenWindow("חלון > 9 משהו", 40000) && !MenuCommands.ShowsOpenWindow("תצוגה > 100% = 22775", 22775) && MenuCommands.ShowsOpenWindow("x", 0xFF09),
+                "doctor menus: a numbered 'חלון' item or an MDI window id is left out, other numbers stay");
+            Check(MenuCommands.DescribePublic(new MenuNode().Popup("קובץ", new MenuNode().Add("יציאה", 57665))).Count == 1, "doctor menus: no 'left out' line when nothing was left out");
+            string menus = File.ReadAllText(Path.Combine(SrcDir(), "Menus.cs"));
+            Check(menus.Contains("Unmatched[cmd.Name] = DescribePublic(menu)"), "doctor menus: menus_not_matched uses the filtered list");
+            // "שמור > כל העמודים" is not taken for "שמור > הכל" (not shown to be the same command)
+            var r = MenuCommands.Choose(menu33, Ids.TextSaveAllCmd);
+            Check(!r.ByText && r.Id == Ids.TextSaveAll, "text save all: 'כל העמודים' is not matched as 'הכל' (" + r.How + ")");
         }
 
         // ---- IT-944: Responsa 34 shows its search window after 7-16 s (a pilot's measurement); the tool waits up to 60 s

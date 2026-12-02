@@ -56,6 +56,12 @@ namespace ResponsaMcp
                 foreach (var m in new[] { "checkbox", "checkbox-disabled", "checkbox-deaf" }) CheckBox(ui, host, root, m);
                 AtLeastOne(ui, host, root, false);
                 AtLeastOne(ui, host, root, true);
+                // IT-952: the warning at the chooser's OK (Responsa 31 and 33): mode, view listed every database, expected
+                OkWarn(ui, host, root, "okwarn-closes", true, "applied");
+                OkWarn(ui, host, root, "okwarn-closes", false, "stuck");
+                OkWarn(ui, host, root, "okwarn-stays", true, "stuck");
+                OkWarn(ui, host, root, "okwarn-twice", true, "stuck");
+                OkWarn(ui, host, root, "okwarn-other", true, "stuck");
             }
             finally
             {
@@ -232,6 +238,54 @@ namespace ResponsaMcp
                 else
                     Check(error != null && error.Contains("בחר במאגר אחד לפחות") && error.Contains("(at OK)") && Log(log).Length == 0 && !exited,
                         name + "a StuckError with the message and the step, nothing pressed");
+                tr.Finished = true;
+                StopHost(pi, 0);
+                return 0;
+            }, 60000);
+        }
+
+        /// <summary>
+        /// IT-952: Ui.WaitChooserClosed after OK, against the host's chooser ("ניהול המאגרים") and its warning. "applied":
+        /// the one exact warning, allowed because the view listed every database, is answered by its own אישור, and the
+        /// chooser closes: no error, answered, traced "(at OK)". "stuck": a StuckError, and the warning is never pressed
+        /// unless it was the allowed one (then the chooser stayed open, or a second warning came, which is not pressed).
+        /// </summary>
+        static void OkWarn(UiThread ui, string host, string root, string mode, bool listedAll, string want)
+        {
+            string dir = Path.Combine(root, mode + (listedAll ? "-listed" : "-notlisted"));
+            Directory.CreateDirectory(dir);
+            string log = Path.Combine(dir, "host.log"), name = mode + (listedAll ? " (view listed all): " : " (view not read): ");
+            ui.Run(delegate ()
+            {
+                IntPtr w;
+                var pi = StartHost(ui, host, dir, mode, log, h => Win.Class(h) == "#32770" && Win.DialogMessage(h).Contains("אזהרה"), out w);
+                if (w == IntPtr.Zero) { Check(false, name + "the host window did not open"); StopHost(pi, 0); return 0; }
+                IntPtr sheet = Win.Dialogs((uint)pi.dwProcessId).FirstOrDefault(d => Win.Text(d) == "ניהול המאגרים");
+                if (sheet == IntPtr.Zero) { Check(false, name + "the host chooser did not open"); StopHost(pi, 0); return 0; }
+                var tr = new Ui.ChooserTrace("select every database") { Step = "at OK" };
+                Ui.LastChooser = tr;
+                var ok = new Ui.OkWarning { ViewListedAll = listedAll };
+                string error = null; bool answered = false;
+                var sw = Stopwatch.StartNew();
+                try { answered = Ui.WaitChooserClosed((uint)pi.dwProcessId, sheet, ok); }
+                catch (StuckError e) { error = e.Message; Console.WriteLine("    " + e.Message); }
+                string pressed = string.Join(" ", Log(log));
+                Console.WriteLine("    pressed: '" + pressed + "', answered " + answered + ", error " + (error ?? "none") + " (" + sw.ElapsedMilliseconds + " ms)");
+                if (want == "applied")
+                {
+                    Check(error == null && answered && pressed == "PRESSED|1", name + "answered by its own אישור, the chooser closed, no error");
+                    Check(tr.Report().Contains("answered 'בחר במאגר אחד לפחות' (at OK)"), name + "the trace says it was answered at OK (" + tr.Report() + ")");
+                }
+                else
+                {
+                    Check(error != null, name + "a StuckError");
+                    if (mode == "okwarn-stays")
+                        Check(pressed == "PRESSED|1" && error.Contains("did not close after Responsa's 'בחר במאגר אחד לפחות' at OK was answered"), name + "answered once, then 'did not close' (" + pressed + ")");
+                    else if (mode == "okwarn-twice")
+                        Check(pressed == "PRESSED|1" && error.Contains("בחר במאגר אחד לפחות") && error.Contains("(at OK)"), name + "the first answered, the second fatal and not pressed (" + pressed + ")");
+                    else
+                        Check(pressed == "" && error.Contains("(at OK)"), name + "fatal, nothing pressed (" + pressed + ")");
+                }
                 tr.Finished = true;
                 StopHost(pi, 0);
                 return 0;
